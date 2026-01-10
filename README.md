@@ -472,6 +472,10 @@ Connect to your Audiobookshelf instance to browse and listen to audiobooks withi
 4. Enter your API key (found in Audiobookshelf under Settings > Users > your user > API Token)
 5. Test the connection and save
 
+### AudioMuse (Optional)
+
+AudioMuse provides external audio analysis. Configure the base URL in Settings  System Settings  Audio Analysis Provider. The service must have indexed your library; Lidify queries `GET /api/search_tracks` and `GET /external/get_score` on that base URL.
+
 ### Soulseek
 
 For finding rare tracks and one-offs that aren't available through traditional sources, Lidify has built-in Soulseek support.
@@ -638,6 +642,7 @@ Administrators have access to additional settings:
 -   **Storage Paths** - View configured paths
 -   **Cache Management** - Clear caches if needed
 -   **Advanced** - Download retry settings, concurrent download limits
+-   **Audio Analysis Provider** - Choose Essentia (local) or AudioMuse API and set the AudioMuse URL
 
 ### Download Settings
 

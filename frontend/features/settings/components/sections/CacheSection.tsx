@@ -740,9 +740,43 @@ export function CacheSection({ settings, onUpdate }: CacheSectionProps) {
                     </SettingsRow>
                 )}
 
+                <SettingsRow
+                    label="Audio Analysis Provider"
+                    description="Choose between local Essentia analysis or AudioMuse API results."
+                >
+                    <select
+                        value={settings.audioAnalysisProvider}
+                        onChange={(e) =>
+                            onUpdate({
+                                audioAnalysisProvider: e.target.value as SystemSettings["audioAnalysisProvider"],
+                            })
+                        }
+                        className="bg-[#1c1c1c] text-white text-sm rounded-lg px-3 py-2 border border-white/10"
+                    >
+                        <option value="essentia">Essentia (local)</option>
+                        <option value="audiomuse">AudioMuse (external)</option>
+                    </select>
+                </SettingsRow>
+
+                {settings.audioAnalysisProvider === "audiomuse" && (
+                    <SettingsRow
+                        label="AudioMuse URL"
+                        description="Base URL for the AudioMuse API."
+                    >
+                        <input
+                            type="text"
+                            value={settings.audioMuseUrl}
+                            onChange={(e) =>
+                                onUpdate({ audioMuseUrl: e.target.value })
+                            }
+                            className="w-full bg-[#1c1c1c] text-white text-sm rounded-lg px-3 py-2 border border-white/10"
+                        />
+                    </SettingsRow>
+                )}
 
                 {/* Audio Analyzer Workers Control */}
-                {settings.autoEnrichMetadata && (
+                {settings.autoEnrichMetadata &&
+                    settings.audioAnalysisProvider === "essentia" && (
                     <SettingsRow
                         label="Audio Analysis Workers"
                         description="CPU workers for Essentia ML analysis (BPM, key, mood, energy). Lower values reduce CPU usage on older systems."

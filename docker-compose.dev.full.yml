@@ -1,0 +1,115 @@
+# Lidify Full Stack (Development)
+# Builds backend + frontend containers and runs Postgres + Redis locally.
+#
+# Usage:
+#   docker compose -f docker-compose.dev.full.yml up -d --build
+
+services:
+    backend:
+        build:
+            context: ./backend
+            dockerfile: Dockerfile
+        container_name: lidify_dev_backend
+        environment:
+            DATABASE_URL: postgresql://lidify:lidify@postgres:5432/lidify
+            POSTGRES_USER: lidify
+            POSTGRES_PASSWORD: lidify
+            POSTGRES_DB: lidify
+            REDIS_URL: redis://redis:6379
+            PORT: 3006
+            NODE_ENV: development
+            SESSION_SECRET: dev-session-secret-32-chars-minimum!!
+            SETTINGS_ENCRYPTION_KEY: ${SETTINGS_ENCRYPTION_KEY:-dev-settings-encryption-key-32!!}
+            MUSIC_PATH: /music
+            TRANSCODE_CACHE_PATH: /app/cache/transcodes
+            TRANSCODE_CACHE_MAX_GB: 10
+            ALLOWED_ORIGINS: http://localhost:3030
+            LIDIFY_CALLBACK_URL: http://backend:3006
+        volumes:
+            - "${MUSIC_PATH:-D:/Music}:/music"
+            - backend_dev_cache:/app/cache
+            - backend_dev_logs:/app/logs
+        ports:
+            - "3006:3006"
+        depends_on:
+            postgres:
+                condition: service_healthy
+            redis:
+                condition: service_healthy
+        restart: unless-stopped
+
+    frontend:
+        build:
+            context: ./frontend
+            dockerfile: Dockerfile
+            args:
+                NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-}
+                BACKEND_URL: http://backend:3006
+        container_name: lidify_dev_frontend
+        environment:
+            NODE_ENV: production
+            BACKEND_URL: http://backend:3006
+            NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-}
+        ports:
+            - "3030:3030"
+        depends_on:
+            - backend
+        restart: unless-stopped
+
+    postgres:
+        image: postgres:16-alpine
+        container_name: lidify_dev_db
+        environment:
+            POSTGRES_USER: lidify
+            POSTGRES_PASSWORD: lidify
+            POSTGRES_DB: lidify
+        volumes:
+            - postgres_dev_data:/var/lib/postgresql/data
+        ports:
+            - "5433:5432"
+        restart: unless-stopped
+        healthcheck:
+            test: ["CMD-SHELL", "pg_isready -U lidify -d lidify"]
+            interval: 10s
+            timeout: 5s
+            retries: 5
+
+    redis:
+        image: redis:7-alpine
+        container_name: lidify_dev_redis
+        ports:
+            - "6380:6379"
+        restart: unless-stopped
+        healthcheck:
+            test: ["CMD", "redis-cli", "ping"]
+            interval: 10s
+            timeout: 5s
+            retries: 5
+
+    audio-analyzer:
+        build:
+            context: ./services/audio-analyzer
+        container_name: lidify_dev_audio_analyzer
+        environment:
+            REDIS_URL: redis://redis:6379
+            DATABASE_URL: postgresql://lidify:lidify@postgres:5432/lidify
+            MUSIC_PATH: /music
+            BATCH_SIZE: 10
+            SLEEP_INTERVAL: 5
+            NUM_WORKERS: 2
+            THREADS_PER_WORKER: 1
+        volumes:
+            - "${MUSIC_PATH:-D:/Music}:/music:ro"
+        depends_on:
+            postgres:
+                condition: service_healthy
+            redis:
+                condition: service_healthy
+        restart: unless-stopped
+        profiles:
+            - audio-analysis
+
+volumes:
+    postgres_dev_data:
+    backend_dev_cache:
+    backend_dev_logs:

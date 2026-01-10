@@ -55,7 +55,7 @@ services:
             SLEEP_INTERVAL: 5
         volumes:
             # Mount your music library - UPDATE THIS PATH
-            - "${MUSIC_PATH:-C:/Users/kevin/Music}:/music:ro"
+            - "${MUSIC_PATH:-//192.168.2.113/music/Hindi Music}:/music:ro"
         depends_on:
             postgres:
                 condition: service_healthy

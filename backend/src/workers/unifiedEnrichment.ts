@@ -23,6 +23,7 @@ import { audioAnalysisCleanupService } from "../services/audioAnalysisCleanup";
 import { rateLimiter } from "../services/rateLimiter";
 import { getSystemSettings } from "../utils/systemSettings";
 import pLimit from "p-limit";
+import { analyzeTracksWithAudioMuse } from "../services/audioMuse";
 
 // Configuration
 const ARTIST_BATCH_SIZE = 10;
@@ -398,36 +399,44 @@ async function runEnrichmentCycle(fullMode: boolean): Promise<{
             currentPhase: "audio",
         });
 
-        // Get current completed count before cleanup to detect successful analyzer activity
-        const audioCompletedBefore = await prisma.track.count({
-            where: { analysisStatus: "completed" },
-        });
+        const settings = await getSystemSettings();
+        const provider = settings?.audioAnalysisProvider || "essentia";
 
-        // Clean up stale audio analysis jobs first
-        const cleanupResult =
-            await audioAnalysisCleanupService.cleanupStaleProcessing();
-        if (cleanupResult.reset > 0 || cleanupResult.permanentlyFailed > 0) {
-            logger.debug(
-                `[Enrichment] Audio analysis cleanup: ${cleanupResult.reset} reset, ${cleanupResult.permanentlyFailed} permanently failed`
-            );
-        }
+        if (provider === "essentia") {
+            // Get current completed count before cleanup to detect successful analyzer activity
+            const audioCompletedBefore = await prisma.track.count({
+                where: { analysisStatus: "completed" },
+            });
 
-        // Check if analyzer completed tracks since last cycle (evidence it's working)
-        const audioCompletedAfter = await prisma.track.count({
-            where: { analysisStatus: "completed" },
-        });
-        if (audioCompletedAfter > audioCompletedBefore) {
-            audioAnalysisCleanupService.recordSuccess();
-        }
+            // Clean up stale audio analysis jobs first
+            const cleanupResult =
+                await audioAnalysisCleanupService.cleanupStaleProcessing();
+            if (cleanupResult.reset > 0 || cleanupResult.permanentlyFailed > 0) {
+                logger.debug(
+                    `[Enrichment] Audio analysis cleanup: ${cleanupResult.reset} reset, ${cleanupResult.permanentlyFailed} permanently failed`
+                );
+            }
 
-        // Check circuit breaker before queuing new tracks
-        if (audioAnalysisCleanupService.isCircuitOpen()) {
-            logger.warn(
-                "[Enrichment] Audio analysis circuit breaker OPEN - skipping queue"
-            );
-            audioQueued = 0;
+            // Check if analyzer completed tracks since last cycle (evidence it's working)
+            const audioCompletedAfter = await prisma.track.count({
+                where: { analysisStatus: "completed" },
+            });
+            if (audioCompletedAfter > audioCompletedBefore) {
+                audioAnalysisCleanupService.recordSuccess();
+            }
+
+            // Check circuit breaker before queuing new tracks
+            if (audioAnalysisCleanupService.isCircuitOpen()) {
+                logger.warn(
+                    "[Enrichment] Audio analysis circuit breaker OPEN - skipping queue"
+                );
+                audioQueued = 0;
+            } else {
+                // Step 3: Queue audio analysis (NON-BLOCKING)
+                audioQueued = await queueAudioAnalysis();
+            }
         } else {
-            // Step 3: Queue audio analysis (NON-BLOCKING)
+            // Step 3: AudioMuse analysis (synchronous per batch)
             audioQueued = await queueAudioAnalysis();
         }
 
@@ -853,6 +862,12 @@ async function enrichTrackTagsBatch(): Promise<number> {
  * Step 3: Queue pending tracks for audio analysis (Essentia)
  */
 async function queueAudioAnalysis(): Promise<number> {
+    const settings = await getSystemSettings();
+    const provider = settings?.audioAnalysisProvider || "essentia";
+    if (provider === "audiomuse") {
+        return await queueAudioMuseAnalysis(settings?.audioMuseUrl);
+    }
+
     // Find tracks that need audio analysis
     // All tracks should have filePath, so no null check needed
     const tracks = await prisma.track.findMany({
@@ -908,6 +923,66 @@ async function queueAudioAnalysis(): Promise<number> {
     }
 
     return queued;
+}
+
+async function queueAudioMuseAnalysis(
+    audioMuseUrl?: string | null
+): Promise<number> {
+    const settings = await getSystemSettings();
+    const concurrency = settings?.enrichmentConcurrency || 2;
+    const tracks = await prisma.track.findMany({
+        where: {
+            analysisStatus: "pending",
+        },
+        select: {
+            id: true,
+            title: true,
+            displayTitle: true,
+            audioMuseItemId: true,
+            album: {
+                select: {
+                    artist: {
+                        select: {
+                            name: true,
+                            displayName: true,
+                        },
+                    },
+                },
+            },
+        },
+        take: 20,
+        orderBy: { fileModified: "desc" },
+    });
+
+    if (tracks.length === 0) return 0;
+
+    logger.debug(
+        `[Audio Analysis] Processing ${tracks.length} tracks via AudioMuse (concurrency: ${concurrency})...`
+    );
+
+    const candidates = tracks.map((track) => ({
+        id: track.id,
+        title: track.title,
+        displayTitle: track.displayTitle,
+        audioMuseItemId: track.audioMuseItemId,
+        artistName:
+            track.album.artist.displayName ||
+            track.album.artist.name,
+    }));
+
+    const result = await analyzeTracksWithAudioMuse(
+        candidates,
+        audioMuseUrl || undefined,
+        Math.min(concurrency, 5)
+    );
+
+    if (result.completed > 0 || result.failed > 0) {
+        logger.debug(
+            `[Audio Analysis] AudioMuse completed=${result.completed}, failed=${result.failed}`
+        );
+    }
+
+    return result.completed;
 }
 
 /**

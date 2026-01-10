@@ -71,6 +71,8 @@ const systemSettingsSchema = z.object({
     downloadRetryAttempts: z.number().optional(),
     transcodeCacheMaxGb: z.number().optional(),
     soulseekConcurrentDownloads: z.number().min(1).max(10).optional(),
+    audioAnalysisProvider: z.enum(["essentia", "audiomuse"]).optional(),
+    audioMuseUrl: z.string().optional(),
 
     // Download Preferences
     downloadSource: z.enum(["soulseek", "lidarr"]).optional(),
@@ -103,6 +105,8 @@ router.get("/", async (req, res) => {
                     maxConcurrentDownloads: 3,
                     downloadRetryAttempts: 3,
                     transcodeCacheMaxGb: 10,
+                    audioAnalysisProvider: "essentia",
+                    audioMuseUrl: "http://localhost:8001",
                 },
             });
         }

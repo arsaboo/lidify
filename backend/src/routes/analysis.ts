@@ -5,6 +5,10 @@ import { redisClient } from "../utils/redis";
 import { requireAuth, requireAdmin } from "../middleware/auth";
 import { getSystemSettings } from "../utils/systemSettings";
 import os from "os";
+import {
+    analyzeTrackWithAudioMuse,
+    analyzeTracksWithAudioMuse,
+} from "../services/audioMuse";
 
 const router = Router();
 
@@ -17,6 +21,8 @@ const ANALYSIS_QUEUE = "audio:analysis:queue";
  */
 router.get("/status", requireAuth, async (req, res) => {
     try {
+        const settings = await getSystemSettings();
+        const provider = settings?.audioAnalysisProvider || "essentia";
         // Get counts by status
         const statusCounts = await prisma.track.groupBy({
             by: ["analysisStatus"],
@@ -29,8 +35,11 @@ router.get("/status", requireAuth, async (req, res) => {
         const processing = statusCounts.find(s => s.analysisStatus === "processing")?._count || 0;
         const pending = statusCounts.find(s => s.analysisStatus === "pending")?._count || 0;
 
-        // Get queue length from Redis
-        const queueLength = await redisClient.lLen(ANALYSIS_QUEUE);
+        // Get queue length from Redis (only for Essentia)
+        const queueLength =
+            provider === "essentia"
+                ? await redisClient.lLen(ANALYSIS_QUEUE)
+                : 0;
 
         const progress = total > 0 ? Math.round((completed / total) * 100) : 0;
 
@@ -57,6 +66,66 @@ router.get("/status", requireAuth, async (req, res) => {
 router.post("/start", requireAuth, requireAdmin, async (req, res) => {
     try {
         const { limit = 100, priority = "recent" } = req.body;
+        const settings = await getSystemSettings();
+        const provider = settings?.audioAnalysisProvider || "essentia";
+
+        const trackOrder =
+            priority === "recent" ? { fileModified: "desc" } : { title: "asc" };
+
+        if (provider === "audiomuse") {
+            const tracks = await prisma.track.findMany({
+                where: {
+                    analysisStatus: "pending",
+                },
+                select: {
+                    id: true,
+                    title: true,
+                    displayTitle: true,
+                    audioMuseItemId: true,
+                    album: {
+                        select: {
+                            artist: {
+                                select: {
+                                    name: true,
+                                    displayName: true,
+                                },
+                            },
+                        },
+                    },
+                },
+                orderBy: trackOrder,
+                take: Math.min(limit, 500),
+            });
+
+            if (tracks.length === 0) {
+                return res.json({
+                    message: "No pending tracks to analyze",
+                    queued: 0,
+                });
+            }
+
+            const candidates = tracks.map((track) => ({
+                id: track.id,
+                title: track.title,
+                displayTitle: track.displayTitle,
+                audioMuseItemId: track.audioMuseItemId,
+                artistName:
+                    track.album.artist.displayName ||
+                    track.album.artist.name,
+            }));
+
+            const result = await analyzeTracksWithAudioMuse(
+                candidates,
+                settings?.audioMuseUrl || undefined,
+                Math.min(settings?.enrichmentConcurrency || 2, 5)
+            );
+
+            return res.json({
+                message: `Processed ${result.completed} tracks via AudioMuse`,
+                queued: result.completed,
+                failed: result.failed,
+            });
+        }
 
         // Find pending tracks
         const tracks = await prisma.track.findMany({
@@ -67,9 +136,7 @@ router.post("/start", requireAuth, requireAdmin, async (req, res) => {
                 id: true,
                 filePath: true,
             },
-            orderBy: priority === "recent" 
-                ? { fileModified: "desc" }
-                : { title: "asc" },
+            orderBy: trackOrder,
             take: Math.min(limit, 1000),
         });
 
@@ -136,25 +203,72 @@ router.post("/retry-failed", requireAuth, requireAdmin, async (req, res) => {
 router.post("/analyze/:trackId", requireAuth, async (req, res) => {
     try {
         const { trackId } = req.params;
+        const settings = await getSystemSettings();
+        const provider = settings?.audioAnalysisProvider || "essentia";
 
         const track = await prisma.track.findUnique({
             where: { id: trackId },
-            select: {
-                id: true,
-                filePath: true,
-                analysisStatus: true,
-            },
+            select:
+                provider === "audiomuse"
+                    ? {
+                          id: true,
+                          title: true,
+                          displayTitle: true,
+                          audioMuseItemId: true,
+                          analysisStatus: true,
+                          album: {
+                              select: {
+                                  artist: {
+                                      select: {
+                                          name: true,
+                                          displayName: true,
+                                      },
+                                  },
+                              },
+                          },
+                      }
+                    : {
+                          id: true,
+                          filePath: true,
+                          analysisStatus: true,
+                      },
         });
 
         if (!track) {
             return res.status(404).json({ error: "Track not found" });
         }
 
+        if (provider === "audiomuse") {
+            const result = await analyzeTrackWithAudioMuse(
+                {
+                    id: track.id,
+                    title: track.title,
+                    displayTitle: track.displayTitle,
+                    audioMuseItemId: track.audioMuseItemId,
+                    artistName:
+                        track.album.artist.displayName ||
+                        track.album.artist.name,
+                },
+                settings?.audioMuseUrl || undefined
+            );
+
+            return res.json({
+                message:
+                    result.status === "completed"
+                        ? "Track analyzed via AudioMuse"
+                        : "Track analysis failed via AudioMuse",
+                trackId,
+            });
+        }
+
         // Queue for analysis
-        await redisClient.rPush(ANALYSIS_QUEUE, JSON.stringify({
-            trackId: track.id,
-            filePath: track.filePath,
-        }));
+        await redisClient.rPush(
+            ANALYSIS_QUEUE,
+            JSON.stringify({
+                trackId: track.id,
+                filePath: track.filePath,
+            })
+        );
 
         // Mark as pending if not already
         if (track.analysisStatus !== "processing") {

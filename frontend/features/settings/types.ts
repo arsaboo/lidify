@@ -44,6 +44,8 @@ export interface SystemSettings {
     autoEnrichMetadata: boolean;
     audioAnalyzerWorkers: number;
     soulseekConcurrentDownloads: number;
+    audioAnalysisProvider: "essentia" | "audiomuse";
+    audioMuseUrl: string;
     // Download Preferences
     downloadSource: "soulseek" | "lidarr";
     primaryFailureFallback: "none" | "lidarr" | "soulseek";

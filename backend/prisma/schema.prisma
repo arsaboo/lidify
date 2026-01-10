@@ -126,6 +126,8 @@ model SystemSettings {
   enrichmentConcurrency  Int @default(1)  // 1-5, number of parallel enrichment workers
   audioAnalyzerWorkers   Int @default(2)  // 1-8, number of parallel audio analysis workers
   soulseekConcurrentDownloads Int @default(4)  // 1-10, concurrent Soulseek downloads
+  audioAnalysisProvider  String @default("essentia") // essentia or audiomuse
+  audioMuseUrl           String? @default("http://localhost:8001")
 
   // === Download Preferences ===
   // Primary download source: "soulseek" (per-track) or "lidarr" (full albums)
@@ -272,6 +274,7 @@ model Track {
   analyzedAt         DateTime?
   analysisError      String?   // Error message if failed
   analysisRetryCount Int       @default(0) // Number of retry attempts
+  audioMuseItemId    String?   // AudioMuse track ID for external analysis
   updatedAt          DateTime  @updatedAt
 
   album           Album            @relation(fields: [albumId], references: [id], onDelete: Cascade)
@@ -303,6 +306,7 @@ model Track {
   @@index([arousal])
   @@index([acousticness])
   @@index([instrumentalness])
+  @@index([audioMuseItemId])
   @@index([hasUserOverrides])
 }
 

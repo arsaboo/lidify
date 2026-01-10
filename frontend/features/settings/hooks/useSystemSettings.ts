@@ -28,6 +28,8 @@ const defaultSystemSettings: SystemSettings = {
     autoEnrichMetadata: true,
     audioAnalyzerWorkers: 2,
     soulseekConcurrentDownloads: 4,
+    audioAnalysisProvider: "essentia",
+    audioMuseUrl: "http://localhost:8001",
     // Download preferences
     downloadSource: "soulseek",
     primaryFailureFallback: "none",
@@ -68,7 +70,7 @@ export function useSystemSettings() {
                     const value = settings[key];
                     // Convert null to empty string for string fields
                     if (value === null && typeof defaultSystemSettings[key as keyof SystemSettings] === 'string') {
-                        sanitized[key] = '';
+                        sanitized[key] = defaultSystemSettings[key as keyof SystemSettings];
                     } else {
                         sanitized[key] = value;
                     }
