@@ -78,7 +78,11 @@ export class MusicScannerService {
         logger.debug(`Found ${audioFiles.length} audio files`);
 
         // Step 2: Get existing tracks from database
-        const existingTracks = await prisma.track.findMany({
+        const existingTracks: Array<{
+            id: string;
+            filePath: string;
+            fileModified: Date | null;
+        }> = await prisma.track.findMany({
             select: {
                 id: true,
                 filePath: true,
@@ -172,7 +176,8 @@ export class MusicScannerService {
         }
 
         // Step 5: Clean up orphaned albums (albums with no tracks)
-        const orphanedAlbums = await prisma.album.findMany({
+        const orphanedAlbums: Array<{ id: string; title: string }> =
+            await prisma.album.findMany({
             where: {
                 tracks: { none: {} },
             },
@@ -189,7 +194,8 @@ export class MusicScannerService {
         }
 
         // Step 6: Clean up orphaned artists (artists with no albums)
-        const orphanedArtists = await prisma.artist.findMany({
+        const orphanedArtists: Array<{ id: string; name: string }> =
+            await prisma.artist.findMany({
             where: {
                 albums: { none: {} },
             },
@@ -672,7 +678,9 @@ export class MusicScannerService {
                 // If so, any new albums from them should also be DISCOVER
                 let isDiscoveryArtist = false;
                 if (!isDiscoveryByPath && !isDiscoveryByJob) {
-                    const artistAlbums = await prisma.album.findMany({
+                    const artistAlbums: Array<{
+                        location: "LIBRARY" | "DISCOVER";
+                    }> = await prisma.album.findMany({
                         where: { artistId: artist.id },
                         select: { location: true },
                     });

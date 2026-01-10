@@ -450,7 +450,8 @@ export class MoodBucketService {
         const selectedIds = shuffled.slice(0, limit).map((b) => b.trackId);
 
         // Get cover URLs for the selected tracks
-        const tracks = await prisma.track.findMany({
+        const tracks: Array<{ id: string; album: { coverUrl: string | null } }> =
+            await prisma.track.findMany({
             where: { id: { in: selectedIds } },
             select: {
                 id: true,
