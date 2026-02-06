@@ -90,6 +90,7 @@ export function getPreferredArtistName(name1: string, name2: string): string {
  * - This ensures "Of Mice & Men" and "Of Mice And Men" match
  */
 export function normalizeArtistName(name: string): string {
+    if (name == null) return "";
     let normalized = stripDiacritics(name.trim().toLowerCase());
     
     // Normalize "&" to "and" (handles "Of Mice & Men" vs "Of Mice And Men")
@@ -107,7 +108,43 @@ export function normalizeArtistName(name: string): string {
  * - Trims whitespace
  */
 export function normalizeAlbumTitle(title: string): string {
+    if (title == null) return "";
     return title.trim().toLowerCase();
+}
+
+/**
+ * Strip edition/version suffixes from album titles for better search matching
+ * "In A Time Lapse (Deluxe Edition)" → "In A Time Lapse"
+ * "Abbey Road (2019 Remaster)" → "Abbey Road"
+ * "Dark Side of the Moon [Remastered]" → "Dark Side of the Moon"
+ */
+export function stripAlbumEdition(title: string): string {
+    // Guard against ReDoS - skip regex for excessively long inputs
+    if (!title || title.length > 500) {
+        return title?.trim() || "";
+    }
+
+    return title
+        // Remove parenthetical edition/version markers
+        .replace(
+            /\s*\([^)]*(?:deluxe|remaster|expanded|anniversary|bonus|special|limited|collector|platinum|edition|version|original|soundtrack|motion picture|super deluxe|explicit|clean|mono|stereo|remix|live|acoustic|unplugged|sessions?|recording|import|japan|uk|us)\s*[^)]*\)\s*/gi,
+            ""
+        )
+        // Remove bracketed edition markers
+        .replace(
+            /\s*\[[^\]]*(?:deluxe|remaster|expanded|anniversary|bonus|special|limited|collector|platinum|edition|version|original|soundtrack|motion picture|super deluxe|explicit|clean|mono|stereo|remix|live|acoustic|unplugged|sessions?|recording|import|japan|uk|us)\s*[^\]]*\]\s*/gi,
+            ""
+        )
+        // Remove trailing dash content with edition keywords
+        .replace(
+            /\s*[-–—:]\s*(?:\d{4}\s+)?(?:deluxe|remaster|expanded|anniversary|bonus|special|limited|collector|platinum|edition|version|original|mono|stereo|remix|live|acoustic).*$/gi,
+            ""
+        )
+        // Remove trailing year in parentheses (often indicates remaster year)
+        .replace(/\s*\(\d{4}\)\s*$/, "")
+        // Clean up any double spaces or trailing whitespace
+        .replace(/\s+/g, " ")
+        .trim();
 }
 
 /**
@@ -123,6 +160,7 @@ export function areArtistNamesSimilar(
     name2: string,
     threshold: number = 95
 ): boolean {
+    if (name1 == null || name2 == null) return false;
     // First normalize both names
     const normalized1 = normalizeArtistName(name1);
     const normalized2 = normalizeArtistName(name2);
@@ -149,6 +187,7 @@ export function findBestArtistMatch(
     candidates: string[],
     threshold: number = 95
 ): string | null {
+    if (targetName == null || !candidates?.length) return null;
     const normalizedTarget = normalizeArtistName(targetName);
 
     let bestMatch: string | null = null;
@@ -197,7 +236,6 @@ export function extractPrimaryArtist(artistName: string): string {
         / feat\.? /i, // "feat." or "feat "
         / ft\.? /i, // "ft." or "ft "
         / featuring /i,
-        / x /i, // "Artist x Chromeo" style collaborations
     ];
 
     for (const pattern of definiteCollaborationPatterns) {
@@ -213,6 +251,7 @@ export function extractPrimaryArtist(artistName: string): string {
         { pattern: / \& /, name: "&" }, // "Earth, Wind & Fire" shouldn't split
         { pattern: / and /i, name: "and" }, // "The Naked and Famous" shouldn't split
         { pattern: / with /i, name: "with" },
+        { pattern: / x /i, name: "x" }, // "Artist x Chromeo" - applies same heuristics as & and "and"
         { pattern: /, /, name: "," },
     ];
 

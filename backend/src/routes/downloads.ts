@@ -161,21 +161,61 @@ router.post("/", async (req, res) => {
             }
         }
 
-        // Single album download - check for existing job first
-        const existingJob = await prisma.downloadJob.findFirst({
-            where: {
-                targetMbid: mbid,
-                status: { in: ["pending", "processing"] },
-            },
+        // Single album download - use transaction with row-level locking to prevent race conditions
+        // This prevents TOCTOU (Time-Of-Check-Time-Of-Use) race condition where two concurrent
+        // requests could both pass the "check if exists" step and create duplicate jobs
+        const jobResult = await prisma.$transaction(async (tx) => {
+            // Check for existing active job with FOR UPDATE SKIP LOCKED
+            // FOR UPDATE locks the rows for the duration of the transaction
+            // SKIP LOCKED prevents blocking on rows locked by other transactions
+            const existingJobs = await tx.$queryRaw<
+                Array<{
+                    id: string;
+                    status: string;
+                    subject: string;
+                    createdAt: Date;
+                }>
+            >`
+                SELECT id, status, subject, "createdAt"
+                FROM "DownloadJob"
+                WHERE "targetMbid" = ${mbid}
+                AND status IN ('pending', 'processing')
+                FOR UPDATE SKIP LOCKED
+            `;
+
+            if (existingJobs.length > 0) {
+                const existingJob = existingJobs[0];
+                logger.debug(
+                    `[DOWNLOAD] Job already exists for ${mbid}: ${existingJob.id} (${existingJob.status})`
+                );
+                return { duplicate: true, job: existingJob };
+            }
+
+            // No existing active job found, create new one
+            const newJob = await tx.downloadJob.create({
+                data: {
+                    userId,
+                    subject,
+                    type,
+                    targetMbid: mbid,
+                    status: "pending",
+                    metadata: {
+                        downloadType,
+                        rootFolderPath,
+                        artistName: verifiedArtistName,
+                        albumTitle,
+                    },
+                },
+            });
+
+            return { duplicate: false, job: newJob };
         });
 
-        if (existingJob) {
-            logger.debug(
-                `[DOWNLOAD] Job already exists for ${mbid}: ${existingJob.id} (${existingJob.status})`
-            );
+        // Handle duplicate case - return existing job info
+        if (jobResult.duplicate) {
             return res.json({
-                id: existingJob.id,
-                status: existingJob.status,
+                id: jobResult.job.id,
+                status: jobResult.job.status,
                 downloadType,
                 rootFolderPath,
                 message: "Download already in progress",
@@ -183,21 +223,7 @@ router.post("/", async (req, res) => {
             });
         }
 
-        const job = await prisma.downloadJob.create({
-            data: {
-                userId,
-                subject,
-                type,
-                targetMbid: mbid,
-                status: "pending",
-                metadata: {
-                    downloadType,
-                    rootFolderPath,
-                    artistName: verifiedArtistName,
-                    albumTitle,
-                },
-            },
-        });
+        const job = jobResult.job;
 
         logger.debug(
             `[DOWNLOAD] Triggering Lidarr: ${type} "${subject}" -> ${rootFolderPath}`
@@ -226,7 +252,27 @@ router.post("/", async (req, res) => {
             rootFolderPath,
             message: "Download job created. Processing in background.",
         });
-    } catch (error) {
+    } catch (error: any) {
+        // Handle P2002 unique constraint violation - race condition caught by unique index
+        // This can happen when two transactions both see empty results from SKIP LOCKED
+        // and both attempt to insert, with one winning and the other hitting the unique constraint
+        if (error.code === "P2002") {
+            const { mbid } = req.body;
+            const existingJob = await prisma.downloadJob.findFirst({
+                where: {
+                    targetMbid: mbid,
+                    status: { in: ["pending", "processing"] },
+                },
+            });
+            if (existingJob) {
+                return res.json({
+                    id: existingJob.id,
+                    status: existingJob.status,
+                    duplicate: true,
+                    message: "Download already in progress",
+                });
+            }
+        }
         logger.error("Create download job error:", error);
         res.status(500).json({ error: "Failed to create download job" });
     }
@@ -337,37 +383,53 @@ async function processArtistDownload(
                 continue;
             }
 
-            // Use transaction to prevent race conditions when creating jobs
+            // Use transaction with row-level locking to prevent race conditions
             const jobResult = await prisma.$transaction(async (tx) => {
-                // Check for existing active job
-                const existingJob = await tx.downloadJob.findFirst({
-                    where: {
-                        targetMbid: albumMbid,
-                        status: { in: ["pending", "processing"] },
-                    },
-                });
+                // Check for existing active job with FOR UPDATE SKIP LOCKED
+                // This prevents TOCTOU race conditions like in the single download case
+                const existingJobs = await tx.$queryRaw<
+                    Array<{
+                        id: string;
+                        status: string;
+                        subject: string;
+                        createdAt: Date;
+                    }>
+                >`
+                    SELECT id, status, subject, "createdAt"
+                    FROM "DownloadJob"
+                    WHERE "targetMbid" = ${albumMbid}
+                    AND status IN ('pending', 'processing')
+                    FOR UPDATE SKIP LOCKED
+                `;
 
-                if (existingJob) {
+                if (existingJobs.length > 0) {
                     return {
                         skipped: true,
-                        job: existingJob,
+                        job: existingJobs[0],
                         reason: "already_queued",
                     };
                 }
 
                 // Also check for recently failed job (within last 30 seconds) to prevent spam retries
-                const recentFailed = await tx.downloadJob.findFirst({
-                    where: {
-                        targetMbid: albumMbid,
-                        status: "failed",
-                        completedAt: { gte: new Date(Date.now() - 30000) },
-                    },
-                });
+                const recentFailed = await tx.$queryRaw<
+                    Array<{
+                        id: string;
+                        status: string;
+                        completedAt: Date;
+                    }>
+                >`
+                    SELECT id, status, "completedAt"
+                    FROM "DownloadJob"
+                    WHERE "targetMbid" = ${albumMbid}
+                    AND status = 'failed'
+                    AND "completedAt" >= ${new Date(Date.now() - 30000)}
+                    FOR UPDATE SKIP LOCKED
+                `;
 
-                if (recentFailed) {
+                if (recentFailed.length > 0) {
                     return {
                         skipped: true,
-                        job: recentFailed,
+                        job: recentFailed[0],
                         reason: "recently_failed",
                     };
                 }

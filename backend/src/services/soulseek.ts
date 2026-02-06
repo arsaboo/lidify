@@ -61,7 +61,10 @@ class SoulseekService {
     private readonly MAX_DOWNLOAD_RETRIES = 5; // Try up to 5 different users (more retries with shorter timeouts)
 
     // Circuit breaker for failing users
-    private failedUsers = new Map<string, { failures: number; lastFailure: Date }>();
+    private failedUsers = new Map<
+        string,
+        { failures: number; lastFailure: Date }
+    >();
     private readonly FAILURE_THRESHOLD = 3; // Block after 3 failures
     private readonly FAILURE_WINDOW = 300000; // 5 minute window
 
@@ -76,6 +79,11 @@ class SoulseekService {
     private totalSearches = 0;
     private totalSuccessfulSearches = 0;
     private readonly MAX_CONSECUTIVE_EMPTY = 3; // After 3 empty searches, force reconnect
+
+    constructor() {
+        // Start periodic cleanup of failedUsers (every 5 minutes)
+        setInterval(() => this.cleanupFailedUsers(), 5 * 60 * 1000);
+    }
 
     /**
      * Normalize track title for better search results
@@ -136,6 +144,8 @@ class SoulseekService {
                 {
                     user: settings.soulseekUsername,
                     pass: settings.soulseekPassword,
+                    host: "server.slsknet.org",
+                    port: 2242,
                 },
                 (err: Error | null, client: SlskClient) => {
                     if (err) {
@@ -147,6 +157,16 @@ class SoulseekService {
                         return reject(err);
                     }
                     this.client = client;
+                    // Prevent crash on unhandled socket errors
+                    if ((client as any).on) {
+                        (client as any).on("error", (error: Error) => {
+                            sessionLog(
+                                "SOULSEEK",
+                                `Client connection error: ${error.message}`,
+                                "ERROR"
+                            );
+                        });
+                    }
                     this.connectedAt = new Date();
                     this.consecutiveEmptySearches = 0;
                     sessionLog("SOULSEEK", "Connected to Soulseek network");
@@ -193,18 +213,24 @@ class SoulseekService {
 
         // Short cooldown after FAILED attempts (5s), longer after SUCCESS (30s)
         const now = Date.now();
-        
+
         // If last successful connection was recent, respect cooldown
-        if (!force && this.lastConnectAttempt > 0 &&
-            now - this.lastConnectAttempt < this.RECONNECT_COOLDOWN) {
+        if (
+            !force &&
+            this.lastConnectAttempt > 0 &&
+            now - this.lastConnectAttempt < this.RECONNECT_COOLDOWN
+        ) {
             throw new Error(
                 "Connection cooldown - please wait before retrying"
             );
         }
-        
+
         // If last FAILED attempt was very recent (5s), wait briefly
-        if (!force && this.lastFailedAttempt > 0 &&
-            now - this.lastFailedAttempt < this.FAILED_RECONNECT_COOLDOWN) {
+        if (
+            !force &&
+            this.lastFailedAttempt > 0 &&
+            now - this.lastFailedAttempt < this.FAILED_RECONNECT_COOLDOWN
+        ) {
             throw new Error(
                 "Connection recently failed - please wait before retrying"
             );
@@ -266,11 +292,13 @@ class SoulseekService {
 
     /**
      * Search for a track and return the best match plus alternatives for retry
+     * @param timeoutMs - Search timeout in milliseconds (default 45000 for downloads, use 15000 for UI)
      */
     async searchTrack(
         artistName: string,
         trackTitle: string,
-        isRetry: boolean = false
+        isRetry: boolean = false,
+        timeoutMs: number = 45000
     ): Promise<SearchTrackResult> {
         this.totalSearches++;
         const searchId = this.totalSearches;
@@ -302,7 +330,7 @@ class SoulseekService {
         const normalizedTitle = this.normalizeTrackTitle(trackTitle);
         const useNormalized = normalizedTitle !== trackTitle;
 
-        const query = `${artistName} ${normalizedTitle}`;
+        const query = `${artistName} ${normalizedTitle}`.trim();
         if (useNormalized) {
             sessionLog(
                 "SOULSEEK",
@@ -311,176 +339,205 @@ class SoulseekService {
         }
         sessionLog(
             "SOULSEEK",
-            `[Search #${searchId}] Searching: "${query}" (connected ${connectionAge}s, ${this.consecutiveEmptySearches} consecutive empty)`
+            `[Search #${searchId}] Searching: "${query}" (timeout ${timeoutMs}ms, connected ${connectionAge}s, ${this.consecutiveEmptySearches} consecutive empty)`
         );
 
-        return new Promise(async (resolve) => {
+        return new Promise((resolve) => {
             const searchStartTime = Date.now();
-            this.client!.search(
-                {
-                    req: query,
-                    timeout: 45000, // 45 seconds for individual tracks (popular tracks can return large results)
-                },
-                async (err, results) => {
-                    const searchDuration = Date.now() - searchStartTime;
+            try {
+                this.client!.search(
+                    {
+                        req: query,
+                        timeout: timeoutMs,
+                    },
+                    async (err, results) => {
+                        const searchDuration = Date.now() - searchStartTime;
 
-                    if (err) {
                         sessionLog(
                             "SOULSEEK",
-                            `[Search #${searchId}] Search error after ${searchDuration}ms: ${err.message}`,
-                            "ERROR"
+                            `[Search #${searchId}] Raw results received: ${
+                                results
+                                    ? Array.isArray(results)
+                                        ? results.length
+                                        : "not an array"
+                                    : "null"
+                            }`
                         );
-                        this.consecutiveEmptySearches++;
 
-                        // If we get an error and haven't retried, force reconnect and try again
-                        if (!isRetry && this.consecutiveEmptySearches >= 2) {
+                        if (err) {
                             sessionLog(
                                 "SOULSEEK",
-                                `[Search #${searchId}] Search error detected, forcing reconnect and retry...`,
-                                "WARN"
+                                `[Search #${searchId}] Search error after ${searchDuration}ms: ${err.message}`,
+                                "ERROR"
                             );
-                            this.forceDisconnect();
-                            return resolve(
-                                await this.searchTrack(
-                                    artistName,
-                                    trackTitle,
-                                    true
-                                )
-                            );
+                            this.consecutiveEmptySearches++;
+
+                            // If we get an error and haven't retried, force reconnect and try again
+                            if (
+                                !isRetry &&
+                                this.consecutiveEmptySearches >= 2
+                            ) {
+                                sessionLog(
+                                    "SOULSEEK",
+                                    `[Search #${searchId}] Search error detected, forcing reconnect and retry...`,
+                                    "WARN"
+                                );
+                                this.forceDisconnect();
+                                return resolve(
+                                    await this.searchTrack(
+                                        artistName,
+                                        trackTitle,
+                                        true
+                                    )
+                                );
+                            }
+
+                            return resolve({
+                                found: false,
+                                bestMatch: null,
+                                allMatches: [],
+                            });
                         }
 
-                        return resolve({
-                            found: false,
-                            bestMatch: null,
-                            allMatches: [],
-                        });
-                    }
-
-                    if (!results || results.length === 0) {
-                        this.consecutiveEmptySearches++;
-                        sessionLog(
-                            "SOULSEEK",
-                            `[Search #${searchId}] No results found after ${searchDuration}ms (${this.consecutiveEmptySearches}/${this.MAX_CONSECUTIVE_EMPTY} consecutive empty)`,
-                            "WARN"
-                        );
-
-                        // If too many consecutive empty searches, connection might be stale
-                        if (
-                            !isRetry &&
-                            this.consecutiveEmptySearches >=
-                                this.MAX_CONSECUTIVE_EMPTY
-                        ) {
+                        if (!results || results.length === 0) {
+                            this.consecutiveEmptySearches++;
                             sessionLog(
                                 "SOULSEEK",
-                                `[Search #${searchId}] Too many consecutive empty searches, forcing reconnect and retry...`,
+                                `[Search #${searchId}] No results found after ${searchDuration}ms (${this.consecutiveEmptySearches}/${this.MAX_CONSECUTIVE_EMPTY} consecutive empty)`,
                                 "WARN"
                             );
-                            this.forceDisconnect();
-                            return resolve(
-                                await this.searchTrack(
-                                    artistName,
-                                    trackTitle,
-                                    true
-                                )
-                            );
+
+                            // If too many consecutive empty searches, connection might be stale
+                            if (
+                                !isRetry &&
+                                this.consecutiveEmptySearches >=
+                                    this.MAX_CONSECUTIVE_EMPTY
+                            ) {
+                                sessionLog(
+                                    "SOULSEEK",
+                                    `[Search #${searchId}] Too many consecutive empty searches, forcing reconnect and retry...`,
+                                    "WARN"
+                                );
+                                this.forceDisconnect();
+                                return resolve(
+                                    await this.searchTrack(
+                                        artistName,
+                                        trackTitle,
+                                        true
+                                    )
+                                );
+                            }
+
+                            return resolve({
+                                found: false,
+                                bestMatch: null,
+                                allMatches: [],
+                            });
                         }
 
-                        return resolve({
-                            found: false,
-                            bestMatch: null,
-                            allMatches: [],
-                        });
-                    }
+                        // Reset consecutive empty counter on successful results
+                        this.consecutiveEmptySearches = 0;
+                        this.lastSuccessfulSearch = new Date();
+                        this.totalSuccessfulSearches++;
 
-                    // Reset consecutive empty counter on successful results
-                    this.consecutiveEmptySearches = 0;
-                    this.lastSuccessfulSearch = new Date();
-                    this.totalSuccessfulSearches++;
-
-                    sessionLog(
-                        "SOULSEEK",
-                        `[Search #${searchId}] Found ${
-                            results.length
-                        } results in ${searchDuration}ms (success rate: ${Math.round(
-                            (this.totalSuccessfulSearches /
-                                this.totalSearches) *
-                                100
-                        )}%)`
-                    );
-
-                    // Filter for audio files with available slots
-                    const audioExtensions = [
-                        ".flac",
-                        ".mp3",
-                        ".m4a",
-                        ".ogg",
-                        ".opus",
-                        ".wav",
-                        ".aac",
-                    ];
-                    const audioFiles = results.filter((r) => {
-                        const filename = (r.file || "").toLowerCase();
-                        const isAudio = audioExtensions.some((ext) =>
-                            filename.endsWith(ext)
-                        );
-                        // Prefer files with slots available (faster download)
-                        return isAudio;
-                    });
-
-                    if (audioFiles.length === 0) {
                         sessionLog(
                             "SOULSEEK",
-                            `[Search #${searchId}] No audio files in ${results.length} results`,
-                            "WARN"
+                            `[Search #${searchId}] Found ${
+                                results.length
+                            } results in ${searchDuration}ms (success rate: ${Math.round(
+                                (this.totalSuccessfulSearches /
+                                    this.totalSearches) *
+                                    100
+                            )}%)`
                         );
-                        return resolve({
-                            found: false,
-                            bestMatch: null,
-                            allMatches: [],
+
+                        // Filter for audio files with available slots
+                        const audioExtensions = [
+                            ".flac",
+                            ".mp3",
+                            ".m4a",
+                            ".ogg",
+                            ".opus",
+                            ".wav",
+                            ".aac",
+                        ];
+                        const audioFiles = results.filter((r) => {
+                            const filename = (r.file || "").toLowerCase();
+                            const isAudio = audioExtensions.some((ext) =>
+                                filename.endsWith(ext)
+                            );
+                            // Prefer files with slots available (faster download)
+                            return isAudio;
                         });
-                    }
 
-                    // Rank and score all results
-                    const rankedMatches = this.rankAllResults(
-                        audioFiles,
-                        artistName,
-                        trackTitle
-                    );
+                        if (audioFiles.length === 0) {
+                            sessionLog(
+                                "SOULSEEK",
+                                `[Search #${searchId}] No audio files in ${results.length} results`,
+                                "WARN"
+                            );
+                            return resolve({
+                                found: false,
+                                bestMatch: null,
+                                allMatches: [],
+                            });
+                        }
 
-                    if (rankedMatches.length === 0) {
+                        // Rank and score all results
+                        const rankedMatches = this.rankAllResults(
+                            audioFiles,
+                            artistName,
+                            trackTitle
+                        );
+
+                        if (rankedMatches.length === 0) {
+                            sessionLog(
+                                "SOULSEEK",
+                                `[Search #${searchId}] No suitable match found from ${audioFiles.length} audio files`,
+                                "WARN"
+                            );
+                            return resolve({
+                                found: false,
+                                bestMatch: null,
+                                allMatches: [],
+                            });
+                        }
+
+                        const best = rankedMatches[0];
                         sessionLog(
                             "SOULSEEK",
-                            `[Search #${searchId}] No suitable match found from ${audioFiles.length} audio files`,
-                            "WARN"
+                            `[Search #${searchId}] ✓ MATCH: ${
+                                best.filename
+                            } | ${best.quality} | ${Math.round(
+                                best.size / 1024 / 1024
+                            )}MB | User: ${best.username} | Score: ${
+                                best.score
+                            }`
                         );
-                        return resolve({
-                            found: false,
-                            bestMatch: null,
-                            allMatches: [],
+                        sessionLog(
+                            "SOULSEEK",
+                            `[Search #${searchId}] Found ${rankedMatches.length} alternative sources for retry`
+                        );
+
+                        resolve({
+                            found: true,
+                            bestMatch: best,
+                            allMatches: rankedMatches,
                         });
                     }
-
-                    const best = rankedMatches[0];
-                    sessionLog(
-                        "SOULSEEK",
-                        `[Search #${searchId}] ✓ MATCH: ${best.filename} | ${
-                            best.quality
-                        } | ${Math.round(best.size / 1024 / 1024)}MB | User: ${
-                            best.username
-                        } | Score: ${best.score}`
-                    );
-                    sessionLog(
-                        "SOULSEEK",
-                        `[Search #${searchId}] Found ${rankedMatches.length} alternative sources for retry`
-                    );
-
-                    resolve({
-                        found: true,
-                        bestMatch: best,
-                        allMatches: rankedMatches,
-                    });
-                }
-            );
+                );
+            } catch (syncError: any) {
+                sessionLog(
+                    "SOULSEEK",
+                    `[Search #${searchId}] Synchronous error: ${syncError.message}`,
+                    "ERROR"
+                );
+                resolve({
+                    found: false,
+                    bestMatch: null,
+                    allMatches: [],
+                });
+            }
         });
     }
 
@@ -501,6 +558,24 @@ class SoulseekService {
     }
 
     /**
+     * Periodically clean up expired entries from failedUsers Map
+     * Called every 5 minutes to prevent unbounded memory growth
+     */
+    private cleanupFailedUsers(): void {
+        const now = Date.now();
+        let cleaned = 0;
+        for (const [username, record] of this.failedUsers.entries()) {
+            if (now - record.lastFailure.getTime() > this.FAILURE_WINDOW) {
+                this.failedUsers.delete(username);
+                cleaned++;
+            }
+        }
+        if (cleaned > 0) {
+            sessionLog("SOULSEEK", `Cleaned up ${cleaned} expired user failure records`);
+        }
+    }
+
+    /**
      * Record a user failure for circuit breaker
      */
     private recordUserFailure(username: string): void {
@@ -515,7 +590,9 @@ class SoulseekService {
         if (record.failures >= this.FAILURE_THRESHOLD) {
             sessionLog(
                 "SOULSEEK",
-                `User ${username} blocked: ${record.failures} failures in ${Math.round(
+                `User ${username} blocked: ${
+                    record.failures
+                } failures in ${Math.round(
                     this.FAILURE_WINDOW / 60000
                 )}min window`,
                 "WARN"
@@ -527,12 +604,20 @@ class SoulseekService {
      * Categorize download errors for smarter retry behavior
      */
     private categorizeError(error: Error): {
-        type: "user_offline" | "timeout" | "connection" | "file_not_found" | "unknown";
+        type:
+            | "user_offline"
+            | "timeout"
+            | "connection"
+            | "file_not_found"
+            | "unknown";
         skipUser: boolean;
     } {
         const message = error.message.toLowerCase();
 
-        if (message.includes("user not exist") || message.includes("user offline")) {
+        if (
+            message.includes("user not exist") ||
+            message.includes("user offline")
+        ) {
             return { type: "user_offline", skipUser: true };
         }
         if (message.includes("timed out") || message.includes("timeout")) {
@@ -544,7 +629,10 @@ class SoulseekService {
         ) {
             return { type: "connection", skipUser: true };
         }
-        if (message.includes("file not found") || message.includes("no such file")) {
+        if (
+            message.includes("file not found") ||
+            message.includes("no such file")
+        ) {
             return { type: "file_not_found", skipUser: true };
         }
         return { type: "unknown", skipUser: false };
@@ -562,6 +650,7 @@ class SoulseekService {
         // Normalize search terms for matching
         const normalizedArtist = artistName
             .toLowerCase()
+            .replace(/^the\s+/, "") // Remove leading "the"
             .replace(/\s*&\s*/g, " and ")
             .replace(/[^a-z0-9\s]/g, "");
         const normalizedTitle = trackTitle
@@ -571,7 +660,13 @@ class SoulseekService {
             .replace(/^\d+\s*[-.]?\s*/, ""); // Remove leading track numbers
 
         // Get first word of artist for fuzzy matching
-        const artistFirstWord = normalizedArtist.split(/\s+/)[0];
+        const artistWords = normalizedArtist.split(/\s+/);
+        const artistFirstWord = artistWords[0];
+        // If first word is short (e.g. "of", "a"), try second word too
+        const artistSecondWord =
+            artistWords.length > 1 && artistFirstWord.length < 3
+                ? artistWords[1]
+                : "";
         // Get first few significant words of title
         const titleWords = normalizedTitle
             .split(/\s+/)
@@ -603,15 +698,20 @@ class SoulseekService {
             ) {
                 score += 50; // Full artist match
             } else if (
-                artistFirstWord.length >= 3 &&
-                normalizedFilename.includes(artistFirstWord)
+                (artistFirstWord.length >= 3 &&
+                    normalizedFilename.includes(artistFirstWord)) ||
+                (artistSecondWord &&
+                    normalizedFilename.includes(artistSecondWord))
             ) {
-                score += 35; // Partial artist match (first word)
+                score += 35; // Partial artist match (first/second word)
             }
 
             // Check if filename contains title (full or partial)
             const titleNoSpaces = normalizedTitle.replace(/\s/g, "");
-            if (normalizedFilename.includes(titleNoSpaces)) {
+            if (
+                titleNoSpaces.length > 0 &&
+                normalizedFilename.includes(titleNoSpaces)
+            ) {
                 score += 50; // Full title match
             } else if (
                 titleWords.length > 0 &&
@@ -706,9 +806,16 @@ class SoulseekService {
         try {
             await mkdir(destDir, { recursive: true });
         } catch (err: any) {
-            sessionLog("SOULSEEK", `Failed to create directory ${destDir}: ${err.message}`, "ERROR");
+            sessionLog(
+                "SOULSEEK",
+                `Failed to create directory ${destDir}: ${err.message}`,
+                "ERROR"
+            );
             this.activeDownloads--;
-            return { success: false, error: `Cannot create destination directory: ${err.message}` };
+            return {
+                success: false,
+                error: `Cannot create destination directory: ${err.message}`,
+            };
         }
 
         sessionLog(
@@ -755,53 +862,74 @@ class SoulseekService {
                 speed: 0,
             };
 
-            this.client!.download(
-                {
-                    file: downloadFile,
-                    path: destPath,
-                },
-                (err) => {
-                    if (resolved) return; // Already timed out
-                    resolved = true;
-                    clearTimeout(timeoutId);
-                    this.activeDownloads--;
+            try {
+                this.client!.download(
+                    {
+                        file: downloadFile,
+                        path: destPath,
+                    },
+                    (err) => {
+                        if (resolved) return; // Already timed out
+                        resolved = true;
+                        clearTimeout(timeoutId);
+                        this.activeDownloads--;
 
-                    if (err) {
-                        const errorInfo = this.categorizeError(err);
-                        sessionLog(
-                            "SOULSEEK",
-                            `Download failed (${errorInfo.type}): ${err.message}`,
-                            "ERROR"
-                        );
-                        
-                        // Record user failure if error indicates user issue
-                        if (errorInfo.skipUser) {
-                            this.recordUserFailure(match.username);
+                        if (err) {
+                            const errorInfo = this.categorizeError(err);
+                            sessionLog(
+                                "SOULSEEK",
+                                `Download failed (${errorInfo.type}): ${err.message}`,
+                                "ERROR"
+                            );
+
+                            // Record user failure if error indicates user issue
+                            if (errorInfo.skipUser) {
+                                this.recordUserFailure(match.username);
+                            }
+
+                            return resolve({
+                                success: false,
+                                error: err.message,
+                            });
                         }
-                        
-                        return resolve({ success: false, error: err.message });
-                    }
 
-                    // Verify file was written
-                    if (fs.existsSync(destPath)) {
-                        const stats = fs.statSync(destPath);
-                        sessionLog(
-                            "SOULSEEK",
-                            `✓ Downloaded: ${match.filename} (${Math.round(
-                                stats.size / 1024
-                            )}KB)`
-                        );
-                        resolve({ success: true });
-                    } else {
-                        sessionLog(
-                            "SOULSEEK",
-                            "File not found after download",
-                            "ERROR"
-                        );
-                        resolve({ success: false, error: "File not written" });
+                        // Verify file was written
+                        if (fs.existsSync(destPath)) {
+                            const stats = fs.statSync(destPath);
+                            sessionLog(
+                                "SOULSEEK",
+                                `✓ Downloaded: ${match.filename} (${Math.round(
+                                    stats.size / 1024
+                                )}KB)`
+                            );
+                            resolve({ success: true });
+                        } else {
+                            sessionLog(
+                                "SOULSEEK",
+                                "File not found after download",
+                                "ERROR"
+                            );
+                            resolve({
+                                success: false,
+                                error: "File not written",
+                            });
+                        }
                     }
-                }
-            );
+                );
+            } catch (syncError: any) {
+                clearTimeout(timeoutId);  // Clear timeout to prevent double-resolve
+                resolved = true;
+                this.activeDownloads--;
+                sessionLog(
+                    "SOULSEEK",
+                    `Download synchronous error: ${syncError.message}`,
+                    "ERROR"
+                );
+                resolve({
+                    success: false,
+                    error: `Synchronous error: ${syncError.message}`,
+                });
+            }
         });
     }
 

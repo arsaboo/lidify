@@ -20,29 +20,26 @@ export function useSoulseekSearch({
     query,
 }: UseSoulseekSearchProps): UseSoulseekSearchReturn {
     const [soulseekResults, setSoulseekResults] = useState<SoulseekResult[]>(
-        []
+        [],
     );
     const [isSoulseekSearching, setIsSoulseekSearching] = useState(false);
     const [isSoulseekPolling, setIsSoulseekPolling] = useState(false);
     const [soulseekSearchId, setSoulseekSearchId] = useState<string | null>(
-        null
+        null,
     );
     const [soulseekEnabled, setSoulseekEnabled] = useState(false);
     const [downloadingFiles, setDownloadingFiles] = useState<Set<string>>(
-        new Set()
+        new Set(),
     );
 
     // Check if Soulseek is configured (has credentials)
+    // Use the public /soulseek/status endpoint instead of admin-only /system-settings
     useEffect(() => {
         const checkSoulseekStatus = async () => {
             try {
-                const settings = await api.getSystemSettings();
-                // Soulseek is enabled if both username and password are configured
-                setSoulseekEnabled(
-                    Boolean(
-                        settings.soulseekUsername && settings.soulseekPassword
-                    )
-                );
+                const status = await api.getSlskdStatus();
+                // The status endpoint returns { enabled: boolean, connected: boolean }
+                setSoulseekEnabled(Boolean(status.enabled));
             } catch (error) {
                 console.error("Failed to check Soulseek status:", error);
                 setSoulseekEnabled(false);
@@ -71,27 +68,32 @@ export function useSoulseekSearch({
                 setSoulseekSearchId(searchId);
                 setSoulseekResults([]);
 
-                // Poll for results - limit to 5 for inline display
+                // Poll for results - Soulseek search takes ~45 seconds to complete
+                // Poll for up to 60 seconds to ensure we catch results
                 let pollCount = 0;
-                const maxPolls = 10;
+                const maxPolls = 30; // 30 polls * 2s = 60 seconds max
 
-                // Wait 3 seconds before starting to poll
+                // Wait 3 seconds before starting to poll (give search time to start collecting)
                 await new Promise((resolve) => setTimeout(resolve, 3000));
                 setIsSoulseekSearching(false); // Initial search request complete
 
                 pollInterval = setInterval(async () => {
                     try {
-                        const { results } = await api.getSoulseekResults(
-                            searchId
-                        );
+                        const { results } =
+                            await api.getSoulseekResults(searchId);
 
                         if (results && results.length > 0) {
                             setSoulseekResults(results);
+                            // If we have enough results, we can stop polling early
+                            if (results.length >= 10) {
+                                if (pollInterval) clearInterval(pollInterval);
+                                setIsSoulseekPolling(false);
+                            }
                         }
 
                         pollCount++;
 
-                        if (results.length >= 5 || pollCount >= maxPolls) {
+                        if (pollCount >= maxPolls) {
                             if (pollInterval) clearInterval(pollInterval);
                             setIsSoulseekPolling(false);
                         }
@@ -101,9 +103,12 @@ export function useSoulseekSearch({
                         setIsSoulseekPolling(false);
                     }
                 }, 2000);
-            } catch (error: any) {
+            } catch (error) {
                 console.error("Soulseek search error:", error);
-                if (error.message?.includes("not enabled")) {
+                if (
+                    error instanceof Error &&
+                    error.message?.includes("not enabled")
+                ) {
                     setSoulseekEnabled(false);
                 }
                 setIsSoulseekSearching(false);
@@ -131,7 +136,7 @@ export function useSoulseekSearch({
                 result.filename,
                 result.size,
                 result.parsedArtist,
-                result.parsedAlbum
+                result.parsedAlbum,
             );
 
             // Use the activity sidebar (Active tab) instead of a toast/modal
@@ -139,7 +144,7 @@ export function useSoulseekSearch({
                 window.dispatchEvent(
                     new CustomEvent("set-activity-panel-tab", {
                         detail: { tab: "active" },
-                    })
+                    }),
                 );
                 window.dispatchEvent(new CustomEvent("open-activity-panel"));
                 window.dispatchEvent(new CustomEvent("notifications-changed"));
@@ -152,9 +157,13 @@ export function useSoulseekSearch({
                     return newSet;
                 });
             }, 5000);
-        } catch (error: any) {
+        } catch (error) {
             console.error("Download error:", error);
-            toast.error(error.message || "Failed to start download");
+            const message =
+                error instanceof Error ?
+                    error.message
+                :   "Failed to start download";
+            toast.error(message);
             setDownloadingFiles((prev) => {
                 const newSet = new Set(prev);
                 newSet.delete(result.filename);

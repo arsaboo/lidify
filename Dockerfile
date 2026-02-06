@@ -42,7 +42,9 @@ RUN mkdir -p /app/backend /app/frontend /app/audio-analyzer /app/models \
 WORKDIR /app/audio-analyzer
 
 # Install Python dependencies for audio analysis
+# Note: TensorFlow must be installed explicitly for Python 3.11+ compatibility
 RUN pip3 install --no-cache-dir --break-system-packages \
+    'tensorflow>=2.13.0,<2.16.0' \
     essentia-tensorflow \
     redis \
     psycopg2-binary
@@ -127,8 +129,11 @@ RUN echo "=== Migrations copied ===" && ls -la prisma/migrations/ && echo "=== E
 RUN npm ci && npm cache clean --force
 RUN npx prisma generate
 
-# Copy backend source
+# Copy backend source and build
 COPY backend/src ./src
+COPY backend/tsconfig.json ./
+RUN npm run build
+
 COPY backend/docker-entrypoint.sh ./
 COPY backend/healthcheck.js ./healthcheck-backend.js
 
@@ -203,7 +208,7 @@ stderr_logfile_maxbytes=0
 priority=20
 
 [program:backend]
-command=/bin/bash -c "/app/wait-for-db.sh 120 && cd /app/backend && npx tsx src/index.ts"
+command=/bin/bash -c "/app/wait-for-db.sh 120 && cd /app/backend && node dist/index.js"
 autostart=true
 autorestart=unexpected
 startretries=3

@@ -16,8 +16,9 @@
  * - Playlists: 1 minute (user may be actively modifying)
  */
 
-import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
+import { useQuery, useInfiniteQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { api } from "@/lib/api";
+import type { Artist, Album, Track } from "@/features/library/types";
 
 // ============================================================================
 // QUERY KEY FACTORIES
@@ -35,21 +36,44 @@ export const queryKeys = {
     album: (id: string) => ["album", id] as const,
     albumLibrary: (id: string) => ["album", "library", id] as const,
     albumDiscovery: (id: string) => ["album", "discovery", id] as const,
-    albums: (filters?: Record<string, any>) => ["albums", filters] as const,
+    albums: (filters?: Record<string, unknown>) => ["albums", filters] as const,
 
     // Library queries
     library: () => ["library"] as const,
-    recentlyListened: (limit?: number) => ["library", "recently-listened", limit] as const,
-    recentlyAdded: (limit?: number) => ["library", "recently-added", limit] as const,
+    libraryArtists: (params: {
+        filter?: string;
+        sortBy?: string;
+        limit?: number;
+        offset?: number;
+    }) => ["library", "artists", params] as const,
+    libraryAlbums: (params: {
+        filter?: string;
+        sortBy?: string;
+        limit?: number;
+        offset?: number;
+    }) => ["library", "albums", params] as const,
+    libraryTracks: (params: {
+        sortBy?: string;
+        limit?: number;
+        offset?: number;
+    }) => ["library", "tracks", params] as const,
+    recentlyListened: (limit?: number) =>
+        ["library", "recently-listened", limit] as const,
+    recentlyAdded: (limit?: number) =>
+        ["library", "recently-added", limit] as const,
 
     // Recommendations
     recommendations: (limit?: number) => ["recommendations", limit] as const,
-    similarArtists: (seedArtistId: string, limit?: number) => ["recommendations", "artists", seedArtistId, limit] as const,
-    similarAlbums: (seedAlbumId: string, limit?: number) => ["recommendations", "albums", seedAlbumId, limit] as const,
+    similarArtists: (seedArtistId: string, limit?: number) =>
+        ["recommendations", "artists", seedArtistId, limit] as const,
+    similarAlbums: (seedAlbumId: string, limit?: number) =>
+        ["recommendations", "albums", seedAlbumId, limit] as const,
 
     // Search
-    search: (query: string, type?: string, limit?: number) => ["search", query, type, limit] as const,
-    discoverSearch: (query: string, type?: string, limit?: number) => ["search", "discover", query, type, limit] as const,
+    search: (query: string, type?: string, limit?: number) =>
+        ["search", query, type, limit] as const,
+    discoverSearch: (query: string, type?: string, limit?: number) =>
+        ["search", "discover", query, type, limit] as const,
 
     // Playlists
     playlists: () => ["playlists"] as const,
@@ -69,7 +93,8 @@ export const queryKeys = {
     // Podcasts
     podcasts: () => ["podcasts"] as const,
     podcast: (id: string) => ["podcast", id] as const,
-    topPodcasts: (limit?: number, genreId?: number) => ["podcasts", "top", limit, genreId] as const,
+    topPodcasts: (limit?: number, genreId?: number) =>
+        ["podcasts", "top", limit, genreId] as const,
 
     // Browse (Deezer playlists/radios)
     browseAll: () => ["browse", "all"] as const,
@@ -102,7 +127,7 @@ export function useArtistQuery(id: string | undefined) {
             // Try library first
             try {
                 return await api.getArtist(id);
-            } catch (error) {
+            } catch {
                 // Fallback to discovery
                 return await api.getArtistDiscovery(id);
             }
@@ -173,7 +198,7 @@ export function useAlbumQuery(id: string | undefined) {
             // Try library first
             try {
                 return await api.getAlbum(id);
-            } catch (error) {
+            } catch {
                 // Fallback to discovery
                 return await api.getAlbumDiscovery(id);
             }
@@ -284,6 +309,290 @@ export function useRecentlyAddedQuery(limit: number = 10) {
 }
 
 // ============================================================================
+// LIBRARY PAGE QUERIES (Artists/Albums/Tracks with pagination)
+// ============================================================================
+
+export type LibraryFilter = "owned" | "discovery" | "all";
+export type SortOption = "name" | "name-desc" | "recent" | "tracks";
+
+interface LibraryArtistsParams {
+    filter?: LibraryFilter;
+    sortBy?: SortOption;
+    limit?: number;
+    page?: number;
+    enabled?: boolean;
+}
+
+interface LibraryAlbumsParams {
+    filter?: LibraryFilter;
+    sortBy?: SortOption;
+    limit?: number;
+    page?: number;
+    enabled?: boolean;
+}
+
+interface LibraryTracksParams {
+    sortBy?: SortOption;
+    limit?: number;
+    page?: number;
+    enabled?: boolean;
+}
+
+// Page response types for infinite queries
+interface ArtistsPageResponse {
+    artists: Artist[];
+    total: number;
+    offset: number;
+    limit: number;
+}
+
+interface AlbumsPageResponse {
+    albums: Album[];
+    total: number;
+    offset: number;
+    limit: number;
+}
+
+interface TracksPageResponse {
+    tracks: Track[];
+    total: number;
+    offset: number;
+    limit: number;
+}
+
+// Sort functions - defined once outside components to prevent recreation
+const sortArtists = (artists: Artist[], sortBy: SortOption): Artist[] => {
+    return [...artists].sort((a, b) => {
+        switch (sortBy) {
+            case "name":
+                return a.name.localeCompare(b.name);
+            case "name-desc":
+                return b.name.localeCompare(a.name);
+            case "tracks":
+                return (b.trackCount || 0) - (a.trackCount || 0);
+            default:
+                return 0;
+        }
+    });
+};
+
+const sortAlbums = (albums: Album[], sortBy: SortOption): Album[] => {
+    return [...albums].sort((a, b) => {
+        switch (sortBy) {
+            case "name":
+                return a.title.localeCompare(b.title);
+            case "name-desc":
+                return b.title.localeCompare(a.title);
+            case "recent":
+                return (b.year || 0) - (a.year || 0);
+            default:
+                return 0;
+        }
+    });
+};
+
+const sortTracks = (tracks: Track[], sortBy: SortOption): Track[] => {
+    return [...tracks].sort((a, b) => {
+        switch (sortBy) {
+            case "name":
+                return a.title.localeCompare(b.title);
+            case "name-desc":
+                return b.title.localeCompare(a.title);
+            default:
+                return 0;
+        }
+    });
+};
+
+/**
+ * Hook to fetch library artists with pagination and filtering
+ *
+ * Cache time: 2 minutes (may change as user adds music)
+ */
+export function useLibraryArtistsQuery({
+    filter = "owned",
+    sortBy = "name",
+    limit = 40,
+    page = 1,
+    enabled = true,
+}: LibraryArtistsParams = {}) {
+    const offset = (page - 1) * limit;
+    return useQuery({
+        queryKey: queryKeys.libraryArtists({ filter, sortBy, limit, offset }),
+        queryFn: () => api.getArtists({ limit, offset, filter }),
+        select: (response) => ({
+            artists: sortArtists(response.artists, sortBy),
+            total: response.total,
+            offset: response.offset,
+            limit: response.limit,
+        }),
+        staleTime: 2 * 60 * 1000,
+        enabled,
+        // Add structural sharing to prevent unnecessary re-renders
+        structuralSharing: true,
+        // Use placeholder data for better perceived performance
+        placeholderData: (previousData) => previousData,
+    });
+}
+
+/**
+ * Hook to fetch library albums with infinite pagination and filtering
+ *
+ * Cache time: 2 minutes (may change as user adds music)
+ */
+export function useLibraryAlbumsInfiniteQuery(
+    {
+        filter = "owned",
+        sortBy = "name",
+        limit = 40,
+        enabled = true,
+    }: Omit<LibraryAlbumsParams, 'page'> & { enabled?: boolean } = {},
+) {
+    return useInfiniteQuery<AlbumsPageResponse, Error, { pages: AlbumsPageResponse[], pageParams: number[] }, readonly unknown[], number>({
+        queryKey: queryKeys.libraryAlbums({ filter, sortBy, limit }),
+        queryFn: async ({ pageParam }) => {
+            const offset = (pageParam - 1) * limit;
+            const response = await api.getAlbums({ limit, offset, filter });
+            return {
+                albums: sortAlbums(response.albums, sortBy),
+                total: response.total,
+                offset: response.offset,
+                limit: response.limit,
+            };
+        },
+        getNextPageParam: (lastPage: AlbumsPageResponse, allPages: AlbumsPageResponse[]) => {
+            const totalItems = lastPage.total;
+            const fetchedItems = allPages.flatMap(page => page.albums).length;
+            return fetchedItems < totalItems ? allPages.length + 1 : undefined;
+        },
+        initialPageParam: 1,
+        enabled,
+    });
+}
+
+/**
+ * Hook to fetch library artists with infinite pagination and filtering
+ *
+ * Cache time: 2 minutes (may change as user adds music)
+ */
+export function useLibraryArtistsInfiniteQuery(
+    {
+        filter = "owned",
+        sortBy = "name",
+        limit = 40,
+        enabled = true,
+    }: Omit<LibraryArtistsParams, 'page'> & { enabled?: boolean } = {},
+) {
+    return useInfiniteQuery<ArtistsPageResponse, Error, { pages: ArtistsPageResponse[], pageParams: number[] }, readonly unknown[], number>({
+        queryKey: queryKeys.libraryArtists({ filter, sortBy, limit }),
+        queryFn: async ({ pageParam }) => {
+            const offset = (pageParam - 1) * limit;
+            const response = await api.getArtists({ limit, offset, filter });
+            return {
+                artists: sortArtists(response.artists, sortBy),
+                total: response.total,
+                offset: response.offset,
+                limit: response.limit,
+            };
+        },
+        getNextPageParam: (lastPage: ArtistsPageResponse, allPages: ArtistsPageResponse[]) => {
+            const totalItems = lastPage.total;
+            const fetchedItems = allPages.flatMap(page => page.artists).length;
+            return fetchedItems < totalItems ? allPages.length + 1 : undefined;
+        },
+        initialPageParam: 1,
+        enabled,
+    });
+}
+
+/**
+ * Hook to fetch library albums with pagination and filtering
+ *
+ * Cache time: 2 minutes (may change as user adds music)
+ */
+export function useLibraryAlbumsQuery({
+    filter = "owned",
+    sortBy = "name",
+    limit = 40,
+    page = 1,
+    enabled = true,
+}: LibraryAlbumsParams = {}) {
+    const offset = (page - 1) * limit;
+    return useQuery({
+        queryKey: queryKeys.libraryAlbums({ filter, sortBy, limit, offset }),
+        queryFn: () => api.getAlbums({ limit, offset, filter }),
+        select: (response) => ({
+            albums: sortAlbums(response.albums, sortBy),
+            total: response.total,
+            offset: response.offset,
+            limit: response.limit,
+        }),
+        staleTime: 2 * 60 * 1000,
+        enabled,
+    });
+}
+
+/**
+ * Hook to fetch library tracks with infinite pagination
+ *
+ * Cache time: 2 minutes (may change as user adds music)
+ */
+export function useLibraryTracksInfiniteQuery(
+    {
+        sortBy = "name",
+        limit = 40,
+        enabled = true,
+    }: Omit<LibraryTracksParams, 'page'> & { enabled?: boolean } = {},
+) {
+    return useInfiniteQuery<TracksPageResponse, Error, { pages: TracksPageResponse[], pageParams: number[] }, readonly unknown[], number>({
+        queryKey: queryKeys.libraryTracks({ sortBy, limit }),
+        queryFn: async ({ pageParam }) => {
+            const offset = (pageParam - 1) * limit;
+            const response = await api.getTracks({ limit, offset });
+            return {
+                tracks: sortTracks(response.tracks, sortBy),
+                total: response.total,
+                offset: response.offset,
+                limit: response.limit,
+            };
+        },
+        getNextPageParam: (lastPage: TracksPageResponse, allPages: TracksPageResponse[]) => {
+            const totalItems = lastPage.total;
+            const fetchedItems = allPages.flatMap(page => page.tracks).length;
+            return fetchedItems < totalItems ? allPages.length + 1 : undefined;
+        },
+        initialPageParam: 1,
+        enabled,
+    });
+}
+
+/**
+ * Hook to fetch library tracks with pagination
+ *
+ * Cache time: 2 minutes (may change as user adds music)
+ */
+export function useLibraryTracksQuery({
+    sortBy = "name",
+    limit = 40,
+    page = 1,
+    enabled = true,
+}: LibraryTracksParams = {}) {
+    const offset = (page - 1) * limit;
+    return useQuery({
+        queryKey: queryKeys.libraryTracks({ sortBy, limit, offset }),
+        queryFn: () => api.getTracks({ limit, offset }),
+        select: (response) => ({
+            tracks: sortTracks(response.tracks, sortBy),
+            total: response.total,
+            offset: response.offset,
+            limit: response.limit,
+        }),
+        staleTime: 2 * 60 * 1000,
+        enabled,
+    });
+}
+
+// ============================================================================
 // RECOMMENDATION QUERIES
 // ============================================================================
 
@@ -316,7 +625,10 @@ export function useRecommendationsQuery(limit: number = 10) {
  * @example
  * const { data } = useSimilarArtistsQuery("artist-123", 20);
  */
-export function useSimilarArtistsQuery(seedArtistId: string | undefined, limit: number = 20) {
+export function useSimilarArtistsQuery(
+    seedArtistId: string | undefined,
+    limit: number = 20,
+) {
     return useQuery({
         queryKey: queryKeys.similarArtists(seedArtistId || "", limit),
         queryFn: async () => {
@@ -335,7 +647,10 @@ export function useSimilarArtistsQuery(seedArtistId: string | undefined, limit: 
  * @param limit - Number of recommendations (default: 20)
  * @returns Query result with similar albums
  */
-export function useSimilarAlbumsQuery(seedAlbumId: string | undefined, limit: number = 20) {
+export function useSimilarAlbumsQuery(
+    seedAlbumId: string | undefined,
+    limit: number = 20,
+) {
     return useQuery({
         queryKey: queryKeys.similarAlbums(seedAlbumId || "", limit),
         queryFn: async () => {
@@ -366,12 +681,18 @@ export function useSimilarAlbumsQuery(seedAlbumId: string | undefined, limit: nu
  */
 export function useSearchQuery(
     query: string,
-    type: "all" | "artists" | "albums" | "tracks" | "audiobooks" | "podcasts" = "all",
-    limit: number = 20
+    type:
+        | "all"
+        | "artists"
+        | "albums"
+        | "tracks"
+        | "audiobooks"
+        | "podcasts" = "all",
+    limit: number = 20,
 ) {
     return useQuery({
         queryKey: queryKeys.search(query, type, limit),
-        queryFn: () => api.search(query, type, limit),
+        queryFn: ({ signal }) => api.search(query, type, limit, signal),
         enabled: query.length >= 2, // Only search if query is at least 2 characters
         staleTime: 5 * 60 * 1000, // 5 minutes
     });
@@ -391,11 +712,11 @@ export function useSearchQuery(
 export function useDiscoverSearchQuery(
     query: string,
     type: "music" | "podcasts" | "all" = "music",
-    limit: number = 20
+    limit: number = 20,
 ) {
     return useQuery({
         queryKey: queryKeys.discoverSearch(query, type, limit),
-        queryFn: () => api.discoverSearch(query, type, limit),
+        queryFn: ({ signal }) => api.discoverSearch(query, type, limit, signal),
         enabled: query.length >= 2,
         staleTime: 5 * 60 * 1000, // 5 minutes
     });
@@ -575,9 +896,13 @@ export function usePodcastQuery(id: string | undefined) {
 
             try {
                 return await api.getPodcast(id);
-            } catch (error: any) {
+            } catch (error) {
                 // If podcast not found (404), return null to allow preview mode
-                if (error?.status === 404 || error?.message?.includes('not found') || error?.message?.includes('not subscribed')) {
+                if (
+                    error?.status === 404 ||
+                    error?.message?.includes("not found") ||
+                    error?.message?.includes("not subscribed")
+                ) {
                     return null;
                 }
                 // For other errors, throw to trigger error state
@@ -644,16 +969,21 @@ export function useAddToPlaylistMutation() {
     const queryClient = useQueryClient();
 
     return useMutation({
-        mutationFn: ({ playlistId, trackId }: { playlistId: string; trackId: string }) =>
-            api.addTrackToPlaylist(playlistId, trackId),
+        mutationFn: ({
+            playlistId,
+            trackId,
+        }: {
+            playlistId: string;
+            trackId: string;
+        }) => api.addTrackToPlaylist(playlistId, trackId),
         onSuccess: (_, variables) => {
             // Invalidate the specific playlist query
             queryClient.invalidateQueries({
-                queryKey: queryKeys.playlist(variables.playlistId)
+                queryKey: queryKeys.playlist(variables.playlistId),
             });
             // Also invalidate the playlists list
             queryClient.invalidateQueries({
-                queryKey: queryKeys.playlists()
+                queryKey: queryKeys.playlists(),
             });
         },
     });
@@ -672,12 +1002,17 @@ export function useCreatePlaylistMutation() {
     const queryClient = useQueryClient();
 
     return useMutation({
-        mutationFn: ({ name, isPublic }: { name: string; isPublic?: boolean }) =>
-            api.createPlaylist(name, isPublic),
+        mutationFn: ({
+            name,
+            isPublic,
+        }: {
+            name: string;
+            isPublic?: boolean;
+        }) => api.createPlaylist(name, isPublic),
         onSuccess: () => {
             // Invalidate playlists list to show new playlist
             queryClient.invalidateQueries({
-                queryKey: queryKeys.playlists()
+                queryKey: queryKeys.playlists(),
             });
         },
     });
@@ -700,7 +1035,7 @@ export function useDeletePlaylistMutation() {
         onSuccess: () => {
             // Invalidate playlists list
             queryClient.invalidateQueries({
-                queryKey: queryKeys.playlists()
+                queryKey: queryKeys.playlists(),
             });
         },
     });
@@ -767,7 +1102,7 @@ export function useFeaturedPlaylistsQuery(limit: number = 50) {
         queryKey: queryKeys.browseFeatured(limit),
         queryFn: async (): Promise<PlaylistPreview[]> => {
             const response = await api.get<{ playlists: PlaylistPreview[] }>(
-                `/browse/playlists/featured?limit=${limit}`
+                `/browse/playlists/featured?limit=${limit}`,
             );
             return response.playlists;
         },
@@ -786,7 +1121,7 @@ export function useRadiosQuery(limit: number = 50) {
         queryKey: queryKeys.browseRadios(limit),
         queryFn: async (): Promise<PlaylistPreview[]> => {
             const response = await api.get<{ radios: PlaylistPreview[] }>(
-                `/browse/radios?limit=${limit}`
+                `/browse/radios?limit=${limit}`,
             );
             return response.radios;
         },

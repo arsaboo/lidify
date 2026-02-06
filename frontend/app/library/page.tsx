@@ -1,15 +1,18 @@
 "use client";
 
-import { useState, useEffect } from "react";
+import { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
-import { useAudio } from "@/lib/audio-context";
+import { useAudioControls } from "@/lib/audio-controls-context";
 import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import { Tab, DeleteDialogState } from "@/features/library/types";
 import {
-    useLibraryData,
+    useLibraryArtistsQuery,
+    useLibraryAlbumsQuery,
+    useLibraryTracksQuery,
     LibraryFilter,
     SortOption,
-} from "@/features/library/hooks/useLibraryData";
+} from "@/hooks/useQueries";
+import { useQueryClient } from "@tanstack/react-query";
 import { api } from "@/lib/api";
 import { useLibraryActions } from "@/features/library/hooks/useLibraryActions";
 import { LibraryHeader } from "@/features/library/components/LibraryHeader";
@@ -22,7 +25,7 @@ import { Shuffle, ListFilter } from "lucide-react";
 export default function LibraryPage() {
     const router = useRouter();
     const searchParams = useSearchParams();
-    const { currentTrack, playTracks } = useAudio();
+    const { playTracks } = useAudioControls();
 
     // Get active tab from URL params, default to "artists"
     const activeTab = (searchParams.get("tab") as Tab) || "artists";
@@ -39,20 +42,125 @@ export default function LibraryPage() {
     const [currentPage, setCurrentPage] = useState(urlPage);
     const [showFilters, setShowFilters] = useState(false);
 
+    // Track previous page to detect pagination changes
+    const prevPageRef = useRef(currentPage);
+
     // Sync currentPage with URL changes (browser back/forward)
     useEffect(() => {
         setCurrentPage(urlPage);
     }, [urlPage]);
 
-    // Use custom hooks with server-side pagination
-    const { artists, albums, tracks, isLoading, reloadData, pagination } =
-        useLibraryData({
+    const queryClient = useQueryClient();
+
+    // Use React Query hooks for cached data fetching
+    // Only fetch data for active tab to prevent unnecessary API calls
+    const artistsQuery = useLibraryArtistsQuery({
+        filter,
+        sortBy,
+        limit: itemsPerPage,
+        page: currentPage,
+        enabled: activeTab === "artists",
+    });
+
+    const albumsQuery = useLibraryAlbumsQuery({
+        filter,
+        sortBy,
+        limit: itemsPerPage,
+        page: currentPage,
+        enabled: activeTab === "albums",
+    });
+
+    const tracksQuery = useLibraryTracksQuery({
+        sortBy,
+        limit: itemsPerPage,
+        page: currentPage,
+        enabled: activeTab === "tracks",
+    });
+
+    // Get data based on active tab
+    const artists = useMemo(
+        () => (activeTab === "artists" ? (artistsQuery.data?.artists ?? []) : []),
+        [activeTab, artistsQuery.data?.artists],
+    );
+
+
+
+
+    const albums = useMemo(
+        () => (activeTab === "albums" ? (albumsQuery.data?.albums ?? []) : []),
+        [activeTab, albumsQuery.data?.albums],
+    );
+    const tracks = useMemo(
+        () => (activeTab === "tracks" ? (tracksQuery.data?.tracks ?? []) : []),
+        [activeTab, tracksQuery.data?.tracks],
+    );
+
+    // Loading state based on active tab
+    const isLoading =
+        (activeTab === "artists" && artistsQuery.isLoading) ||
+        (activeTab === "albums" && albumsQuery.isLoading) ||
+        (activeTab === "tracks" && tracksQuery.isLoading);
+
+    // Memoize the loading state to prevent unnecessary re-renders
+    const memoizedIsLoading = useMemo(() => isLoading, [isLoading]);
+
+    // Scroll to top when page changes (after data loads)
+    useEffect(() => {
+        if (prevPageRef.current !== currentPage) {
+            prevPageRef.current = currentPage;
+            // Scroll the main content container, not the window
+            const mainContent = document.getElementById("main-content");
+            if (mainContent) {
+                mainContent.scrollTo({ top: 0, behavior: "instant" });
+            }
+        }
+    }, [currentPage]);
+
+    // Pagination from active query
+    const pagination = useMemo(
+        () => {
+            // Get the total from the query data
+            const total =
+                activeTab === "artists" ? (artistsQuery.data?.total ?? 0)
+                : activeTab === "albums" ? (albumsQuery.data?.total ?? 0)
+                : (tracksQuery.data?.total ?? 0);
+
+            return {
+                total,
+                offset: 0,
+                limit: itemsPerPage,
+                totalPages: Math.ceil(total / itemsPerPage),
+                currentPage,
+                itemsPerPage,
+            };
+        },
+        [
             activeTab,
-            filter,
-            sortBy,
+            artistsQuery.data,
+            albumsQuery.data,
+            tracksQuery.data,
             itemsPerPage,
             currentPage,
-        });
+        ],
+    );
+
+    // Reload data function using React Query invalidation
+    const reloadData = useCallback(async () => {
+        if (activeTab === "artists") {
+            await queryClient.invalidateQueries({
+                queryKey: ["library", "artists"],
+            });
+        } else if (activeTab === "albums") {
+            await queryClient.invalidateQueries({
+                queryKey: ["library", "albums"],
+            });
+        } else {
+            await queryClient.invalidateQueries({
+                queryKey: ["library", "tracks"],
+            });
+        }
+    }, [activeTab, queryClient]);
+
     const {
         playArtist,
         playAlbum,
@@ -90,21 +198,26 @@ export default function LibraryPage() {
     });
 
     // Change tab function
-    const changeTab = (tab: Tab) => {
-        router.push(`/library?tab=${tab}`, { scroll: false });
-    };
+    const changeTab = useCallback(
+        (tab: Tab) => {
+            router.push(`/library?tab=${tab}`, { scroll: false });
+        },
+        [router],
+    );
 
-    // Update page with URL state and scroll to top
-    const updatePage = (page: number) => {
-        const params = new URLSearchParams();
-        params.set("tab", activeTab);
-        params.set("page", String(page));
-        router.push(`/library?${params.toString()}`, { scroll: false });
-        window.scrollTo({ top: 0, behavior: "smooth" });
-    };
+    // Update page with URL state - scroll handled by useEffect on currentPage change
+    const updatePage = useCallback(
+        (page: number) => {
+            const params = new URLSearchParams();
+            params.set("tab", activeTab);
+            params.set("page", String(page));
+            router.push(`/library?${params.toString()}`, { scroll: false });
+        },
+        [activeTab, router],
+    );
 
     // Helper to convert library Track to audio context Track format
-    const formatTracksForAudio = (libraryTracks: typeof tracks) => {
+    const formatTracksForAudio = useCallback((libraryTracks: typeof tracks) => {
         return libraryTracks.map((track) => ({
             id: track.id,
             title: track.title,
@@ -119,19 +232,19 @@ export default function LibraryPage() {
                 coverArt: track.album?.coverArt,
             },
         }));
-    };
+    }, []);
 
     // Wrapper for playTracks that converts track format
-    const handlePlayTracks = (
-        libraryTracks: typeof tracks,
-        startIndex?: number
-    ) => {
-        const formattedTracks = formatTracksForAudio(libraryTracks);
-        playTracks(formattedTracks, startIndex);
-    };
+    const handlePlayTracks = useCallback(
+        (libraryTracks: typeof tracks, startIndex?: number) => {
+            const formattedTracks = formatTracksForAudio(libraryTracks);
+            playTracks(formattedTracks, startIndex);
+        },
+        [formatTracksForAudio, playTracks],
+    );
 
     // Shuffle entire library - uses server-side shuffle for large libraries
-    const handleShuffleLibrary = async () => {
+    const handleShuffleLibrary = useCallback(async () => {
         try {
             // Use server-side shuffle endpoint for better performance with large libraries
             const { tracks: shuffledTracks } = await api.getShuffledTracks(500);
@@ -145,10 +258,10 @@ export default function LibraryPage() {
         } catch (error) {
             console.error("Failed to shuffle library:", error);
         }
-    };
+    }, [formatTracksForAudio, playTracks]);
 
     // Handle delete confirmation
-    const handleDelete = async () => {
+    const handleDelete = useCallback(async () => {
         try {
             switch (deleteConfirm.type) {
                 case "artist":
@@ -174,7 +287,35 @@ export default function LibraryPage() {
             console.error(`Failed to delete ${deleteConfirm.type}:`, error);
             // Keep dialog open on error so user can retry
         }
-    };
+    }, [deleteConfirm, deleteArtist, deleteAlbum, deleteTrack, reloadData]);
+
+    // Memoize delete handlers to prevent grid re-renders
+    const handleDeleteArtist = useCallback((id: string, name: string) => {
+        setDeleteConfirm({
+            isOpen: true,
+            type: "artist",
+            id,
+            title: name,
+        });
+    }, []);
+
+    const handleDeleteAlbum = useCallback((id: string, title: string) => {
+        setDeleteConfirm({
+            isOpen: true,
+            type: "album",
+            id,
+            title,
+        });
+    }, []);
+
+    const handleDeleteTrack = useCallback((id: string, title: string) => {
+        setDeleteConfirm({
+            isOpen: true,
+            type: "track",
+            id,
+            title,
+        });
+    }, []);
 
     return (
         <div className="min-h-screen relative">
@@ -202,9 +343,9 @@ export default function LibraryPage() {
                         <button
                             onClick={() => setShowFilters(!showFilters)}
                             className={`flex items-center justify-center w-8 h-8 rounded-full transition-all ${
-                                showFilters
-                                    ? "bg-white/20 text-white"
-                                    : "bg-white/5 text-gray-400 hover:text-white hover:bg-white/10"
+                                showFilters ?
+                                    "bg-white/20 text-white"
+                                :   "bg-white/5 text-gray-400 hover:text-white hover:bg-white/10"
                             }`}
                             title="Show Filters"
                         >
@@ -214,11 +355,11 @@ export default function LibraryPage() {
                         {/* Item Count */}
                         <span className="text-sm text-gray-400 ml-2">
                             {totalItems.toLocaleString()}{" "}
-                            {activeTab === "artists"
-                                ? "artists"
-                                : activeTab === "albums"
-                                ? "albums"
-                                : "songs"}
+                            {activeTab === "artists" ?
+                                "artists"
+                            : activeTab === "albums" ?
+                                "albums"
+                            :   "songs"}
                         </span>
                     </div>
                 </div>
@@ -233,9 +374,9 @@ export default function LibraryPage() {
                                 <button
                                     onClick={() => setFilter("owned")}
                                     className={`px-3 py-1.5 text-xs font-medium rounded-full transition-all ${
-                                        filter === "owned"
-                                            ? "bg-[#ecb200] text-black"
-                                            : "bg-white/5 text-gray-400 hover:text-white hover:bg-white/10"
+                                        filter === "owned" ?
+                                            "bg-[#ecb200] text-black"
+                                        :   "bg-white/5 text-gray-400 hover:text-white hover:bg-white/10"
                                     }`}
                                 >
                                     Owned
@@ -243,9 +384,9 @@ export default function LibraryPage() {
                                 <button
                                     onClick={() => setFilter("discovery")}
                                     className={`px-3 py-1.5 text-xs font-medium rounded-full transition-all ${
-                                        filter === "discovery"
-                                            ? "bg-purple-500 text-white"
-                                            : "bg-white/5 text-gray-400 hover:text-white hover:bg-white/10"
+                                        filter === "discovery" ?
+                                            "bg-purple-500 text-white"
+                                        :   "bg-white/5 text-gray-400 hover:text-white hover:bg-white/10"
                                     }`}
                                 >
                                     Discovery
@@ -253,9 +394,9 @@ export default function LibraryPage() {
                                 <button
                                     onClick={() => setFilter("all")}
                                     className={`px-3 py-1.5 text-xs font-medium rounded-full transition-all ${
-                                        filter === "all"
-                                            ? "bg-white/20 text-white"
-                                            : "bg-white/5 text-gray-400 hover:text-white hover:bg-white/10"
+                                        filter === "all" ?
+                                            "bg-white/20 text-white"
+                                        :   "bg-white/5 text-gray-400 hover:text-white hover:bg-white/10"
                                     }`}
                                 >
                                     All
@@ -300,16 +441,9 @@ export default function LibraryPage() {
                 {activeTab === "artists" && (
                     <ArtistsGrid
                         artists={artists}
-                        isLoading={isLoading}
+                        isLoading={memoizedIsLoading}
                         onPlay={playArtist}
-                        onDelete={(id, name) =>
-                            setDeleteConfirm({
-                                isOpen: true,
-                                type: "artist",
-                                id,
-                                title: name,
-                            })
-                        }
+                        onDelete={handleDeleteArtist}
                     />
                 )}
 
@@ -318,14 +452,7 @@ export default function LibraryPage() {
                         albums={albums}
                         isLoading={isLoading}
                         onPlay={playAlbum}
-                        onDelete={(id, title) =>
-                            setDeleteConfirm({
-                                isOpen: true,
-                                type: "album",
-                                id,
-                                title,
-                            })
-                        }
+                        onDelete={handleDeleteAlbum}
                     />
                 )}
 
@@ -333,18 +460,10 @@ export default function LibraryPage() {
                     <TracksList
                         tracks={tracks}
                         isLoading={isLoading}
-                        currentTrackId={currentTrack?.id}
                         onPlay={handlePlayTracks}
                         onAddToQueue={addTrackToQueue}
                         onAddToPlaylist={addTrackToPlaylist}
-                        onDelete={(id: string, title: string) =>
-                            setDeleteConfirm({
-                                isOpen: true,
-                                type: "track",
-                                id,
-                                title,
-                            })
-                        }
+                        onDelete={handleDeleteTrack}
                     />
                 )}
 
@@ -373,7 +492,7 @@ export default function LibraryPage() {
                         <button
                             onClick={() =>
                                 updatePage(
-                                    Math.min(totalPages, currentPage + 1)
+                                    Math.min(totalPages, currentPage + 1),
                                 )
                             }
                             disabled={currentPage === totalPages || isLoading}
@@ -403,18 +522,17 @@ export default function LibraryPage() {
                     }
                     onConfirm={handleDelete}
                     title={`Delete ${
-                        deleteConfirm.type === "artist"
-                            ? "Artist"
-                            : deleteConfirm.type === "album"
-                            ? "Album"
-                            : "Track"
+                        deleteConfirm.type === "artist" ? "Artist"
+                        : deleteConfirm.type === "album" ? "Album"
+                        : "Track"
                     }?`}
                     message={
-                        deleteConfirm.type === "track"
-                            ? `Are you sure you want to delete "${deleteConfirm.title}"? This will permanently delete the file from your system.`
-                            : deleteConfirm.type === "album"
-                            ? `Are you sure you want to delete "${deleteConfirm.title}"? This will permanently delete all tracks and files from your system.`
-                            : `Are you sure you want to delete "${deleteConfirm.title}"? This will permanently delete all albums, tracks, and files from your system.`
+                        deleteConfirm.type === "track" ?
+                            `Are you sure you want to delete "${deleteConfirm.title}"? This will permanently delete the file from your system.`
+                        : deleteConfirm.type === "album" ?
+                            `Are you sure you want to delete "${deleteConfirm.title}"? This will permanently delete all tracks and files from your system.`
+                        :   `Are you sure you want to delete "${deleteConfirm.title}"? This will permanently delete all albums, tracks, and files from your system.`
+
                     }
                     confirmText="Delete"
                     cancelText="Cancel"

@@ -1,9 +1,10 @@
-import React, { memo, useCallback } from "react";
-import { Music, Trash2 } from "lucide-react";
+import React, { memo, useCallback, useMemo } from "react";
+import Link from "next/link";
+import { Music, Play, Trash2 } from "lucide-react";
 import { Artist } from "../types";
-import { PlayableCard } from "@/components/ui/PlayableCard";
 import { EmptyState } from "@/components/ui/EmptyState";
 import { GradientSpinner } from "@/components/ui/GradientSpinner";
+import { CachedImage } from "@/components/ui/CachedImage";
 import { api } from "@/lib/api";
 
 interface ArtistsGridProps {
@@ -15,7 +16,7 @@ interface ArtistsGridProps {
 
 const getArtistImageSrc = (coverArt?: string): string | null => {
     if (!coverArt) return null;
-    return api.getCoverArtUrl(coverArt, 300);
+    return api.getCoverArtUrl(coverArt, 200);
 };
 
 interface ArtistCardItemProps {
@@ -33,8 +34,12 @@ const ArtistCardItem = memo(
         onDelete,
     }: ArtistCardItemProps) {
         const handlePlay = useCallback(
-            () => onPlay(artist.id),
-            [artist.id, onPlay]
+            (e: React.MouseEvent) => {
+                e.preventDefault();
+                e.stopPropagation();
+                onPlay(artist.id);
+            },
+            [artist.id, onPlay],
         );
         const handleDelete = useCallback(
             (e: React.MouseEvent) => {
@@ -42,39 +47,67 @@ const ArtistCardItem = memo(
                 e.stopPropagation();
                 onDelete(artist.id, artist.name);
             },
-            [artist.id, artist.name, onDelete]
+            [artist.id, artist.name, onDelete],
+        );
+
+        const coverArtUrl = useMemo(
+            () => getArtistImageSrc(artist.coverArt),
+            [artist.coverArt],
         );
 
         return (
-            <div className="relative group">
-                <PlayableCard
-                    href={`/artist/${artist.mbid || artist.id}`}
-                    coverArt={getArtistImageSrc(artist.coverArt)}
-                    title={artist.name}
-                    subtitle={`${artist.albumCount || 0} albums`}
-                    placeholderIcon={
-                        <Music className="w-10 h-10 text-gray-600" />
-                    }
-                    circular={true}
-                    onPlay={handlePlay}
-                    data-tv-card
-                    data-tv-card-index={index}
-                    tabIndex={0}
-                />
-                {/* Delete button - only visible on hover */}
-                <button
-                    onClick={handleDelete}
-                    className="absolute top-2 right-2 w-7 h-7 rounded-full bg-black/60 hidden md:flex items-center justify-center opacity-0 group-hover:opacity-100 hover:bg-red-600 transition-all z-10"
-                    title="Delete artist"
-                >
-                    <Trash2 className="w-3.5 h-3.5 text-white" />
-                </button>
-            </div>
+            <Link
+                href={`/artist/${artist.mbid || artist.id}`}
+                prefetch={false}
+                data-tv-card
+                data-tv-card-index={index}
+                tabIndex={0}
+                className="group"
+            >
+                <div className="p-3 rounded-md cursor-pointer hover:bg-white/5 transition-colors" style={{ transform: "translateZ(0)" }}>
+                    <div className="relative aspect-square mb-3">
+                        <div className="w-full h-full bg-[#282828] rounded-full flex items-center justify-center overflow-hidden" style={{ contain: "content" }}>
+                            {coverArtUrl ? (
+                                <CachedImage
+                                    src={coverArtUrl}
+                                    alt={artist.name}
+                                    fill
+                                    className="object-cover group-hover:scale-105 transition-transform"
+                                    sizes="(max-width: 640px) 50vw, (max-width: 1024px) 25vw, 16vw"
+                                />
+                            ) : (
+                                <Music className="w-10 h-10 text-gray-600" />
+                            )}
+                        </div>
+                        {/* Play button */}
+                        <button
+                            onClick={handlePlay}
+                            className="absolute bottom-1 right-1 w-10 h-10 rounded-full bg-[#ecb200] flex items-center justify-center shadow-xl opacity-0 group-hover:opacity-100 transition-opacity"
+                        >
+                            <Play className="w-4 h-4 fill-current ml-0.5 text-black" />
+                        </button>
+                        {/* Delete button */}
+                        <button
+                            onClick={handleDelete}
+                            className="absolute top-1 right-1 w-7 h-7 rounded-full bg-black/60 hidden md:flex items-center justify-center opacity-0 group-hover:opacity-100 hover:bg-red-600 transition-opacity"
+                            title="Delete artist"
+                        >
+                            <Trash2 className="w-3.5 h-3.5 text-white" />
+                        </button>
+                    </div>
+                    <h3 className="text-sm font-semibold text-white truncate">
+                        {artist.name}
+                    </h3>
+                    <p className="text-xs text-gray-400 mt-0.5 truncate">
+                        {artist.albumCount || 0} albums
+                    </p>
+                </div>
+            </Link>
         );
     },
     (prevProps, nextProps) => {
         return prevProps.artist.id === nextProps.artist.id;
-    }
+    },
 );
 
 const ArtistsGrid = memo(function ArtistsGrid({

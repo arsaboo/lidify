@@ -55,6 +55,11 @@ services:
             interval: 30s
             timeout: 10s
             retries: 3
+        networks:
+            default:
+                aliases:
+                    - backend
+                    - lidify_backend
 
     # Frontend Web UI - Your Lidify Next.js app
     frontend:
@@ -65,6 +70,8 @@ services:
                 # Prefer relative /api requests (Next.js rewrites will proxy to backend).
                 # If you need a custom API URL, set NEXT_PUBLIC_API_URL explicitly.
                 NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-}
+                # Build type: "nightly" for dev builds, unset/empty for tagged releases
+                NEXT_PUBLIC_BUILD_TYPE: ${NEXT_PUBLIC_BUILD_TYPE:-nightly}
         container_name: lidify_frontend
         environment:
             NODE_ENV: ${NODE_ENV:-production}
@@ -248,7 +255,7 @@ services:
             resources:
                 limits:
                     memory: 6G
-                    cpus: '4'
+                    cpus: "4"
                 reservations:
                     memory: 2G
         # Disabled by default - enable when needed

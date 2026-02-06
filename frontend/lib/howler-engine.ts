@@ -52,11 +52,18 @@ class HowlerEngine {
     private readonly popFadeMs: number = 10; // ms - micro-fade to reduce click/pop on track changes
     private shouldRetryLoads: boolean = false; // Only retry transient load errors where it helps (Android WebView)
     private cleanupTimeoutId: NodeJS.Timeout | null = null; // Track cleanup timeout to prevent race conditions
-    
+    private pendingCleanupHowls: Set<Howl> = new Set(); // Track Howls being cleaned up
+
     // Seek state management - prevents stale timeupdate events during seeks
     private isSeeking: boolean = false;
     private seekTargetTime: number | null = null;
     private seekTimeoutId: NodeJS.Timeout | null = null;
+
+    // Preload state - for gapless playback
+    private preloadHowl: Howl | null = null;
+    private preloadSrc: string | null = null;
+    private preloadFormat: string | undefined = undefined;
+    private isPreloading: boolean = false;
 
     constructor() {
         // Initialize event listener maps
@@ -73,6 +80,33 @@ class HowlerEngine {
             "timeupdate",
         ];
         events.forEach((event) => this.eventListeners.set(event, new Set()));
+    }
+
+    /**
+     * Initialize engine with saved preferences
+     * Call this before first playback
+     */
+    initializeFromStorage(): void {
+        if (typeof window === 'undefined') return;
+
+        try {
+            const savedVolume = localStorage.getItem('lidify_volume');
+            const savedMuted = localStorage.getItem('lidify_muted');
+
+            if (savedVolume) {
+                this.state.volume = parseFloat(savedVolume);
+            }
+            if (savedMuted === 'true') {
+                this.state.isMuted = true;
+            }
+
+            // Apply to global Howler if available
+            if (typeof Howler !== 'undefined') {
+                Howler.volume(this.state.isMuted ? 0 : this.state.volume);
+            }
+        } catch (error) {
+            console.error('[HowlerEngine] Failed to initialize from storage:', error);
+        }
     }
 
     /**
@@ -98,6 +132,39 @@ class HowlerEngine {
         // Prevent duplicate loads - if already loading this URL, skip
         if (this.isLoading && this.state.currentSrc === src) {
             return;
+        }
+
+        // Check if this source is preloaded - enables instant gapless switching
+        if (this.isPreloaded(src)) {
+            const preloadedHowl = this.getPreloadedHowl(src);
+            if (preloadedHowl) {
+                // Clean up current track
+                this.cleanup();
+
+                this.state.currentSrc = src;
+                this.howl = preloadedHowl;
+
+                // Set up event handlers for the preloaded instance
+                this.setupHowlEventHandlers();
+
+                // Set correct volume
+                const targetVolume = this.state.isMuted ? 0 : this.state.volume;
+                this.howl.volume(targetVolume);
+
+                // Mark as loaded and emit asynchronously
+                // IMPORTANT: Must be async so callers can register listeners before event fires
+                this.isLoading = false;
+                this.state.duration = this.howl.duration() || 0;
+
+                // Use setTimeout to emit after caller registers listeners
+                setTimeout(() => {
+                    this.emit("load", { duration: this.state.duration });
+                    if (autoplay) {
+                        this.play();
+                    }
+                }, 0);
+                return;
+            }
         }
 
         // Set loading guard immediately
@@ -144,20 +211,12 @@ class HowlerEngine {
             this.retryCount = 0;
         }
 
-        // Add format hints (required for URLs without file extensions)
-        // Include multiple formats as fallbacks - browser will try them in order
+        // Add format hint if provided
+        // Only use the specific format - fallbacks cause wrong decoder attempts
         if (format) {
-            // Put the expected format first, then common fallbacks
-            const formats = [format];
-            if (!formats.includes("mp3")) formats.push("mp3");
-            if (!formats.includes("flac")) formats.push("flac");
-            if (!formats.includes("mp4")) formats.push("mp4");
-            if (!formats.includes("webm")) formats.push("webm");
-            howlConfig.format = formats;
-        } else {
-            // Default format order if none specified
-            howlConfig.format = ["mp3", "flac", "mp4", "webm", "wav"];
+            howlConfig.format = [format];
         }
+        // If no format provided, let Howler detect from Content-Type header
 
         this.howl = new Howl({
             ...howlConfig,
@@ -352,6 +411,116 @@ class HowlerEngine {
     }
 
     /**
+     * Preload a track in the background for gapless playback
+     * @param src - Audio URL to preload
+     * @param format - Audio format hint (mp3, flac, etc.)
+     */
+    preload(src: string, format?: string): void {
+        // Don't preload if same as current source
+        if (this.state.currentSrc === src) {
+            return;
+        }
+
+        // Don't preload if already preloading/preloaded same source
+        if (this.preloadSrc === src) {
+            return;
+        }
+
+        // Cancel any existing preload first
+        this.cancelPreload();
+
+        this.isPreloading = true;
+        this.preloadSrc = src;
+        this.preloadFormat = format;
+
+        // Detect if running in Android WebView
+        const isAndroidWebView =
+            typeof navigator !== "undefined" &&
+            /wv/.test(navigator.userAgent.toLowerCase()) &&
+            /android/.test(navigator.userAgent.toLowerCase());
+
+        // Check if this is a podcast/audiobook stream
+        const isPodcastOrAudiobook =
+            src.includes("/api/podcasts/") || src.includes("/api/audiobooks/");
+
+        // Build Howl config (same logic as load())
+        const howlConfig: any = {
+            src: [src],
+            html5: isPodcastOrAudiobook || !isAndroidWebView,
+            autoplay: false,
+            preload: true,
+            volume: 0, // Start muted for preload
+            ...(isAndroidWebView && { xhr: { timeout: 30000 } }),
+        };
+
+        // Only add format if provided
+        if (format) {
+            howlConfig.format = [format];
+        }
+
+        this.preloadHowl = new Howl({
+            ...howlConfig,
+            onload: () => {
+                this.isPreloading = false;
+            },
+            onloaderror: (id, error) => {
+                console.error("[HowlerEngine] Preload error:", error);
+                this.cancelPreload();
+            },
+        });
+    }
+
+    /**
+     * Cancel any in-progress preload
+     */
+    cancelPreload(): void {
+        if (this.preloadHowl) {
+            try {
+                this.preloadHowl.unload();
+            } catch {
+                // Intentionally ignored: cleanup errors are harmless
+            }
+            this.preloadHowl = null;
+        }
+        this.preloadSrc = null;
+        this.preloadFormat = undefined;
+        this.isPreloading = false;
+    }
+
+    /**
+     * Check if a source is preloaded and ready
+     * @param src - Audio URL to check
+     */
+    isPreloaded(src: string): boolean {
+        return (
+            this.preloadSrc === src &&
+            this.preloadHowl !== null &&
+            !this.isPreloading
+        );
+    }
+
+    /**
+     * Get the preloaded Howl instance and transfer ownership
+     * After calling this, the caller owns the Howl and must manage its lifecycle
+     * @param src - Audio URL to get preloaded Howl for
+     * @returns The preloaded Howl instance or null if not preloaded
+     */
+    getPreloadedHowl(src: string): Howl | null {
+        if (!this.isPreloaded(src)) {
+            return null;
+        }
+
+        const howl = this.preloadHowl;
+        // Transfer ownership - clear preload state without unloading
+        this.preloadHowl = null;
+        this.preloadSrc = null;
+        this.preloadFormat = undefined;
+        this.isPreloading = false;
+
+        return howl;
+    }
+
+    /**
      * Set volume (0-1)
      */
     setVolume(volume: number): void {
@@ -502,12 +671,64 @@ class HowlerEngine {
     }
 
     /**
+     * Set up event handlers on a Howl instance
+     * Used to attach handlers to preloaded instances after ownership transfer
+     */
+    private setupHowlEventHandlers(): void {
+        if (!this.howl) return;
+
+        this.howl.on("play", () => {
+            this.state.isPlaying = true;
+            this.userInitiatedPlay = false;
+            this.startTimeUpdates();
+            this.emit("play");
+        });
+
+        this.howl.on("pause", () => {
+            this.state.isPlaying = false;
+            this.userInitiatedPlay = false;
+            this.stopTimeUpdates();
+            this.emit("pause");
+        });
+
+        this.howl.on("stop", () => {
+            this.state.isPlaying = false;
+            this.state.currentTime = 0;
+            this.stopTimeUpdates();
+            this.emit("stop");
+        });
+
+        this.howl.on("end", () => {
+            this.state.isPlaying = false;
+            this.stopTimeUpdates();
+            this.emit("end");
+        });
+
+        this.howl.on("seek", () => {
+            if (this.howl) {
+                this.state.currentTime = this.howl.seek() as number;
+                this.emit("seek", { time: this.state.currentTime });
+            }
+        });
+
+        this.howl.on("playerror", (id, error) => {
+            console.error("[HowlerEngine] Play error:", error);
+            this.state.isPlaying = false;
+            this.userInitiatedPlay = false;
+            this.stopTimeUpdates();
+            this.emit("playerror", { error });
+        });
+    }
+
+    /**
      * Cleanup current Howl instance
+     * Safe for rapid consecutive calls - tracks pending cleanups
      */
     private cleanup(): void {
+        this.cancelPreload();
         this.stopTimeUpdates();
 
-        // Cancel any pending cleanup timeout to prevent race conditions
+        // Cancel any pending cleanup timeout
         if (this.cleanupTimeoutId) {
             clearTimeout(this.cleanupTimeoutId);
             this.cleanupTimeoutId = null;
@@ -518,34 +739,40 @@ class HowlerEngine {
             const wasPlaying = this.state.isPlaying;
             const targetVolume = this.state.isMuted ? 0 : this.state.volume;
 
-            // Detach immediately so new loads don't race with cleanup.
+            // Detach immediately so new loads don't race with cleanup
             this.howl = null;
+
+            // Track this howl for cleanup
+            this.pendingCleanupHowls.add(oldHowl);
+
+            const finalizeCleanup = (howl: Howl) => {
+                try {
+                    howl.stop();
+                    howl.unload();
+                } catch {
+                    // Intentionally ignored: Howl instance is being destroyed
+                }
+                // Remove from pending set
+                this.pendingCleanupHowls.delete(howl);
+            };
 
             try {
                 if (wasPlaying) {
-                    // Micro-fade before stop/unload to reduce click/pop artifacts.
+                    // Micro-fade before stop/unload to reduce click/pop artifacts
                     oldHowl.fade(targetVolume, 0, this.popFadeMs);
                     this.cleanupTimeoutId = setTimeout(() => {
                         this.cleanupTimeoutId = null;
-                        try {
-                            oldHowl.stop();
-                            oldHowl.unload();
-                        } catch {
-                            // ignore
-                        }
+                        finalizeCleanup(oldHowl);
                     }, this.popFadeMs + 2);
                 } else {
-                    // Synchronous cleanup when not playing - no race condition risk
-                    oldHowl.stop();
-                    oldHowl.unload();
+                    // Synchronous cleanup when not playing
+                    finalizeCleanup(oldHowl);
                 }
             } catch {
-                // Ignore errors during cleanup
+                // Intentionally ignored: cleanup errors on destroyed Howl are harmless
+                finalizeCleanup(oldHowl);
             }
         }
-
-        // Note: Removed Howler.unload() - it was unloading ALL audio globally
-        // which caused issues. Individual howl.unload() calls are sufficient.
 
         this.state.currentSrc = null;
         this.state.isPlaying = false;
@@ -558,8 +785,21 @@ class HowlerEngine {
      */
     destroy(): void {
         this.cleanup();
+        // Note: cancelPreload() is already called by cleanup()
         this.isLoading = false;
         this.eventListeners.clear();
+
+        // Clean up any pending Howls from rapid cleanup calls
+        for (const howl of this.pendingCleanupHowls) {
+            try {
+                howl.stop();
+                howl.unload();
+            } catch {
+                // Ignore cleanup errors
+            }
+        }
+        this.pendingCleanupHowls.clear();
+
         // Ensure cleanup timeout is cleared
         if (this.cleanupTimeoutId) {
             clearTimeout(this.cleanupTimeoutId);

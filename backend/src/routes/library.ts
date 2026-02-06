@@ -32,6 +32,7 @@ import {
     getDecadeWhereClause,
     getDecadeFromYear,
 } from "../utils/dateFilters";
+import { shuffleArray } from "../utils/shuffle";
 
 const router = Router();
 
@@ -411,119 +412,21 @@ router.get("/recently-listened", async (req, res) => {
             albumCounts.map((ac) => [ac.artistId, ac._count.rgMbid])
         );
 
-        // Add on-demand image fetching for artists without heroUrl
-        const results = await Promise.all(
-            limitedItems.map(async (item) => {
-                if (item.type === "audiobook" || item.type === "podcast") {
-                    return item;
-                } else {
-                    // Use override pattern: userHeroUrl ?? heroUrl
-                    let coverArt = item.userHeroUrl ?? item.heroUrl;
-
-                    // Fetch image on-demand if missing
-                    if (!coverArt) {
-                        logger.debug(
-                            `[IMAGE] Fetching image on-demand for ${item.name}...`
-                        );
-
-                        // Check Redis cache first
-                        const cacheKey = `hero-image:${item.id}`;
-                        try {
-                            const cached = await redisClient.get(cacheKey);
-                            if (cached) {
-                                coverArt = cached;
-                                logger.debug(`  Found cached image`);
-                            }
-                        } catch (err) {
-                            // Redis errors are non-critical
-                        }
-
-                        // Try Fanart.tv if we have real MBID
-                        if (
-                            !coverArt &&
-                            item.mbid &&
-                            !item.mbid.startsWith("temp-")
-                        ) {
-                            try {
-                                coverArt = await fanartService.getArtistImage(
-                                    item.mbid
-                                );
-                            } catch (err) {
-                                // Fanart.tv failed, continue to next source
-                            }
-                        }
-
-                        // Fallback to Deezer
-                        if (!coverArt) {
-                            try {
-                                coverArt = await deezerService.getArtistImage(
-                                    item.name
-                                );
-                            } catch (err) {
-                                // Deezer failed, continue to next source
-                            }
-                        }
-
-                        // Fallback to Last.fm
-                        if (!coverArt) {
-                            try {
-                                const validMbid =
-                                    item.mbid && !item.mbid.startsWith("temp-")
-                                        ? item.mbid
-                                        : undefined;
-                                const lastfmInfo =
-                                    await lastFmService.getArtistInfo(
-                                        item.name,
-                                        validMbid
-                                    );
-
-                                if (
-                                    lastfmInfo.image &&
-                                    lastfmInfo.image.length > 0
-                                ) {
-                                    const largestImage =
-                                        lastfmInfo.image.find(
-                                            (img: any) =>
-                                                img.size === "extralarge" ||
-                                                img.size === "mega"
-                                        ) ||
-                                        lastfmInfo.image[
-                                            lastfmInfo.image.length - 1
-                                        ];
-
-                                    if (largestImage && largestImage["#text"]) {
-                                        coverArt = largestImage["#text"];
-                                        logger.debug(`  Found Last.fm image`);
-                                    }
-                                }
-                            } catch (err) {
-                                // Last.fm failed, leave as null
-                            }
-                        }
-
-                        // Cache the result for 7 days
-                        if (coverArt) {
-                            try {
-                                await redisClient.setEx(
-                                    cacheKey,
-                                    7 * 24 * 60 * 60,
-                                    coverArt
-                                );
-                                logger.debug(`  Cached image for 7 days`);
-                            } catch (err) {
-                                // Redis errors are non-critical
-                            }
-                        }
-                    }
-
-                    return {
-                        ...item,
-                        coverArt,
-                        albumCount: albumCountMap.get(item.id) || 0,
-                    };
-                }
-            })
-        );
+        // Map results - no on-demand image fetching for performance
+        // Artists without images will show placeholders until enrichment completes
+        const results = limitedItems.map((item) => {
+            if (item.type === "audiobook" || item.type === "podcast") {
+                return item;
+            } else {
+                // Use override pattern: userHeroUrl ?? heroUrl
+                const coverArt = item.userHeroUrl ?? item.heroUrl ?? null;
+                return {
+                    ...item,
+                    coverArt,
+                    albumCount: albumCountMap.get(item.id) || 0,
+                };
+            }
+        });
 
         res.json({ items: results });
     } catch (error) {
@@ -584,115 +487,17 @@ router.get("/recently-added", async (req, res) => {
             albumCounts.map((ac) => [ac.artistId, ac._count.id])
         );
 
-        // ========== ON-DEMAND IMAGE FETCHING FOR RECENTLY ADDED ==========
-        // For artists without heroUrl, fetch images on-demand
-        const artistsWithImages = await Promise.all(
-            Array.from(artistsMap.values()).map(async (artist) => {
-                // Use override pattern: userHeroUrl ?? heroUrl
-                let coverArt = artist.userHeroUrl ?? artist.heroUrl;
-
-                if (!coverArt) {
-                    logger.debug(
-                        `[IMAGE] Fetching image on-demand for ${artist.name}...`
-                    );
-
-                    // Check Redis cache first
-                    const cacheKey = `hero-image:${artist.id}`;
-                    try {
-                        const cached = await redisClient.get(cacheKey);
-                        if (cached) {
-                            coverArt = cached;
-                            logger.debug(`  Found cached image`);
-                        }
-                    } catch (err) {
-                        // Redis errors are non-critical
-                    }
-
-                    // Try Fanart.tv if we have real MBID
-                    if (
-                        !coverArt &&
-                        artist.mbid &&
-                        !artist.mbid.startsWith("temp-")
-                    ) {
-                        try {
-                            coverArt = await fanartService.getArtistImage(
-                                artist.mbid
-                            );
-                        } catch (err) {
-                            // Fanart.tv failed, continue to next source
-                        }
-                    }
-
-                    // Fallback to Deezer
-                    if (!coverArt) {
-                        try {
-                            coverArt = await deezerService.getArtistImage(
-                                artist.name
-                            );
-                        } catch (err) {
-                            // Deezer failed, continue to next source
-                        }
-                    }
-
-                    // Fallback to Last.fm
-                    if (!coverArt) {
-                        try {
-                            const validMbid =
-                                artist.mbid && !artist.mbid.startsWith("temp-")
-                                    ? artist.mbid
-                                    : undefined;
-                            const lastfmInfo =
-                                await lastFmService.getArtistInfo(
-                                    artist.name,
-                                    validMbid
-                                );
-
-                            if (
-                                lastfmInfo.image &&
-                                lastfmInfo.image.length > 0
-                            ) {
-                                const largestImage =
-                                    lastfmInfo.image.find(
-                                        (img: any) =>
-                                            img.size === "extralarge" ||
-                                            img.size === "mega"
-                                    ) ||
-                                    lastfmInfo.image[
-                                        lastfmInfo.image.length - 1
-                                    ];
-
-                                if (largestImage && largestImage["#text"]) {
-                                    coverArt = largestImage["#text"];
-                                    logger.debug(`  Found Last.fm image`);
-                                }
-                            }
-                        } catch (err) {
-                            // Last.fm failed, leave as null
-                        }
-                    }
-
-                    // Cache the result for 7 days
-                    if (coverArt) {
-                        try {
-                            await redisClient.setEx(
-                                cacheKey,
-                                7 * 24 * 60 * 60,
-                                coverArt
-                            );
-                            logger.debug(`  Cached image for 7 days`);
-                        } catch (err) {
-                            // Redis errors are non-critical
-                        }
-                    }
-                }
-
-                return {
-                    ...artist,
-                    coverArt,
-                    albumCount: albumCountMap.get(artist.id) || 0,
-                };
-            })
-        );
+        // Map results - no on-demand image fetching for performance
+        // Artists without images will show placeholders until enrichment completes
+        const artistsWithImages = Array.from(artistsMap.values()).map((artist) => {
+            // Use override pattern: userHeroUrl ?? heroUrl
+            const coverArt = artist.userHeroUrl ?? artist.heroUrl ?? null;
+            return {
+                ...artist,
+                coverArt,
+                albumCount: albumCountMap.get(artist.id) || 0,
+            };
+        });
 
         res.json({ artists: artistsWithImages });
     } catch (error) {
@@ -822,129 +627,18 @@ router.get("/artists", async (req, res) => {
         ]);
 
         // Use DataCacheService for batch image lookup (DB + Redis, no API calls for lists)
+        // NOTE: On-demand image fetching removed for performance - rely on enrichment worker
+        // Artists without images will show placeholders until enrichment completes
         const imageMap = await dataCacheService.getArtistImagesBatch(
-            artistsWithAlbums.map((a) => ({ id: a.id, heroUrl: a.heroUrl, userHeroUrl: a.userHeroUrl }))
-        );
-
-        // ========== ON-DEMAND IMAGE FETCHING FOR LIBRARY ARTISTS ==========
-        // For artists without images, fetch on-demand (fixes Bug 2: Artist images missing on Library page)
-        const artistsWithoutImages = artistsWithAlbums.filter(
-            (artist) => !imageMap.get(artist.id) && !artist.heroUrl
-        );
-
-        logger.debug(
-            `[Library] Found ${artistsWithoutImages.length} artists without images, fetching on-demand...`
-        );
-
-        // Fetch images with concurrency limit of 5 simultaneous requests
-        const imageFetchPromises = artistsWithoutImages.map(async (artist) => {
-            let coverArt: string | null = null;
-
-            logger.debug(
-                `[IMAGE] Fetching image on-demand for ${artist.name}...`
-            );
-
-            // Check Redis cache first
-            const cacheKey = `hero-image:${artist.id}`;
-            try {
-                const cached = await redisClient.get(cacheKey);
-                if (cached) {
-                    coverArt = cached;
-                    logger.debug(`  Found cached image`);
-                    return { artistId: artist.id, coverArt };
-                }
-            } catch (err) {
-                // Redis errors are non-critical
-            }
-
-            // Try Fanart.tv if we have real MBID
-            if (!coverArt && artist.mbid && !artist.mbid.startsWith("temp-")) {
-                try {
-                    coverArt = await fanartService.getArtistImage(artist.mbid);
-                } catch (err) {
-                    // Fanart.tv failed, continue to next source
-                }
-            }
-
-            // Fallback to Deezer
-            if (!coverArt) {
-                try {
-                    coverArt = await deezerService.getArtistImage(artist.name);
-                } catch (err) {
-                    // Deezer failed, continue to next source
-                }
-            }
-
-            // Fallback to Last.fm
-            if (!coverArt) {
-                try {
-                    const validMbid =
-                        artist.mbid && !artist.mbid.startsWith("temp-")
-                            ? artist.mbid
-                            : undefined;
-                    const lastfmInfo = await lastFmService.getArtistInfo(
-                        artist.name,
-                        validMbid
-                    );
-
-                    if (lastfmInfo.image && lastfmInfo.image.length > 0) {
-                        const largestImage =
-                            lastfmInfo.image.find(
-                                (img: any) =>
-                                    img.size === "extralarge" ||
-                                    img.size === "mega"
-                            ) ||
-                            lastfmInfo.image[lastfmInfo.image.length - 1];
-
-                        if (largestImage && largestImage["#text"]) {
-                            coverArt = largestImage["#text"];
-                            logger.debug(`  Found Last.fm image`);
-                        }
-                    }
-                } catch (err) {
-                    // Last.fm failed, leave as null
-                }
-            }
-
-            // Cache the result for 7 days
-            if (coverArt) {
-                try {
-                    await redisClient.setEx(
-                        cacheKey,
-                        7 * 24 * 60 * 60,
-                        coverArt
-                    );
-                    logger.debug(`  Cached image for 7 days`);
-                } catch (err) {
-                    // Redis errors are non-critical
-                }
-            }
-
-            return { artistId: artist.id, coverArt };
-        });
-
-        // Process in batches of 5 for concurrency control
-        const batchSize = 5;
-        const fetchedImages = new Map<string, string | null>();
-        
-        for (let i = 0; i < imageFetchPromises.length; i += batchSize) {
-            const batch = imageFetchPromises.slice(i, i + batchSize);
-            const results = await Promise.allSettled(batch);
-            
-            results.forEach((result) => {
-                if (result.status === "fulfilled" && result.value.coverArt) {
-                    fetchedImages.set(result.value.artistId, result.value.coverArt);
-                }
-            });
-        }
-
-        logger.debug(
-            `[Library] Fetched ${fetchedImages.size} new images on-demand`
+            artistsWithAlbums.map((a) => ({
+                id: a.id,
+                heroUrl: a.heroUrl,
+                userHeroUrl: a.userHeroUrl,
+            }))
         );
 
         const artistsWithImages = artistsWithAlbums.map((artist) => {
             const coverArt =
-                fetchedImages.get(artist.id) ||
                 imageMap.get(artist.id) ||
                 artist.heroUrl ||
                 null;
@@ -1063,10 +757,7 @@ router.get("/enrichment-diagnostics", async (req, res) => {
             ].filter(Boolean),
         });
     } catch (error: any) {
-        logger.error(
-            "[Library] Enrichment diagnostics error:",
-            error?.message
-        );
+        logger.error("[Library] Enrichment diagnostics error:", error?.message);
         res.status(500).json({ error: "Failed to get diagnostics" });
     }
 });
@@ -1103,7 +794,7 @@ router.post("/backfill-genres", async (req, res) => {
                 ],
             },
             select: { id: true, name: true, mbid: true },
-            take: 50,  // Process in batches
+            take: 50, // Process in batches
         });
 
         if (artistsToBackfill.length === 0) {
@@ -1116,7 +807,7 @@ router.post("/backfill-genres", async (req, res) => {
         // Reset these artists to pending so enrichment worker re-processes them
         const result = await prisma.artist.updateMany({
             where: {
-                id: { in: artistsToBackfill.map(a => a.id) },
+                id: { in: artistsToBackfill.map((a) => a.id) },
             },
             data: {
                 enrichmentStatus: "pending",
@@ -1124,12 +815,14 @@ router.post("/backfill-genres", async (req, res) => {
             },
         });
 
-        logger.info(`[Backfill] Reset ${result.count} artists for genre enrichment`);
+        logger.info(
+            `[Backfill] Reset ${result.count} artists for genre enrichment`
+        );
 
         res.json({
             message: `Reset ${result.count} artists for genre enrichment`,
             count: result.count,
-            artists: artistsToBackfill.map(a => a.name).slice(0, 10),
+            artists: artistsToBackfill.map((a) => a.name).slice(0, 10),
         });
     } catch (error: any) {
         logger.error("[Backfill] Genre backfill error:", error?.message);
@@ -1404,10 +1097,7 @@ router.get("/artists/:id", async (req, res) => {
                     }`
                 );
             } catch (error) {
-                logger.error(
-                    `Failed to fetch MusicBrainz discography:`,
-                    error
-                );
+                logger.error(`Failed to fetch MusicBrainz discography:`, error);
                 // Just use database albums
                 albumsWithOwnership = dbAlbums;
             }
@@ -2156,7 +1846,8 @@ router.get("/cover-art/:id?", imageLimiter, async (req, res) => {
                 const imageResponse = await fetch(coverUrl, {
                     headers: {
                         Authorization: `Bearer ${audiobookshelfApiKey}`,
-                        "User-Agent": "Lidify/1.0",
+                        "User-Agent":
+                            "Lidify/1.0.0 (https://github.com/Chevron7Locked/lidify)",
                     },
                 });
 
@@ -2346,7 +2037,8 @@ router.get("/cover-art/:id?", imageLimiter, async (req, res) => {
                 const imageResponse = await fetch(coverUrl, {
                     headers: {
                         Authorization: `Bearer ${audiobookshelfApiKey}`,
-                        "User-Agent": "Lidify/1.0",
+                        "User-Agent":
+                            "Lidify/1.0.0 (https://github.com/Chevron7Locked/lidify)",
                     },
                 });
 
@@ -2457,7 +2149,8 @@ router.get("/cover-art/:id?", imageLimiter, async (req, res) => {
         logger.debug(`[COVER-ART] Fetching: ${coverUrl.substring(0, 100)}...`);
         const imageResponse = await fetch(coverUrl, {
             headers: {
-                "User-Agent": "Lidify/1.0",
+                "User-Agent":
+                    "Lidify/1.0.0 (https://github.com/Chevron7Locked/lidify)",
             },
         });
         if (!imageResponse.ok) {
@@ -2616,7 +2309,8 @@ router.get("/cover-art-colors", imageLimiter, async (req, res) => {
         );
         const imageResponse = await fetch(imageUrl, {
             headers: {
-                "User-Agent": "Lidify/1.0",
+                "User-Agent":
+                    "Lidify/1.0.0 (https://github.com/Chevron7Locked/lidify)",
             },
         });
 
@@ -2754,7 +2448,12 @@ router.get("/tracks/:id/stream", async (req, res) => {
                     `[STREAM] Sending file: ${filePath}, mimeType: ${mimeType}`
                 );
 
-                await streamingService.streamFileWithRangeSupport(req, res, filePath, mimeType);
+                await streamingService.streamFileWithRangeSupport(
+                    req,
+                    res,
+                    filePath,
+                    mimeType
+                );
                 streamingService.destroy();
                 logger.debug(
                     `[STREAM] File sent successfully: ${path.basename(
@@ -2792,7 +2491,12 @@ router.get("/tracks/:id/stream", async (req, res) => {
                             absolutePath
                         );
 
-                    await streamingService.streamFileWithRangeSupport(req, res, filePath, mimeType);
+                    await streamingService.streamFileWithRangeSupport(
+                        req,
+                        res,
+                        filePath,
+                        mimeType
+                    );
                     streamingService.destroy();
                     return;
                 }
@@ -3416,9 +3120,7 @@ router.get("/radio", async (req, res) => {
                 // Query Artist.genres and userGenres fields with raw SQL
                 // Join Artist → Album → Track and filter by genre using LIKE for partial matching
                 // Check BOTH canonical genres AND user-added genres (OR condition)
-                const genreTracks = await prisma.$queryRaw<
-                    { id: string }[]
-                >`
+                const genreTracks = await prisma.$queryRaw<{ id: string }[]>`
                     SELECT DISTINCT t.id
                     FROM "Artist" ar
                     JOIN "Album" a ON a."artistId" = ar.id
@@ -3870,14 +3572,14 @@ router.get("/radio", async (req, res) => {
                     similarTracks.length
                 );
 
-                const selectedOriginal = artistTracks
-                    .sort(() => Math.random() - 0.5)
-                    .slice(0, originalCount);
+                const selectedOriginal = shuffleArray(artistTracks).slice(
+                    0,
+                    originalCount
+                );
                 // Take top vibe-matched tracks (already sorted by vibe score), then shuffle slightly
-                const selectedSimilar = similarTracks
-                    .slice(0, similarCount * 2)
-                    .sort(() => Math.random() - 0.3) // Slight shuffle to add variety
-                    .slice(0, similarCount);
+                const selectedSimilar = shuffleArray(
+                    similarTracks.slice(0, similarCount * 2)
+                ).slice(0, similarCount);
 
                 trackIds = [...selectedOriginal, ...selectedSimilar].map(
                     (t) => t.id
@@ -4430,7 +4132,7 @@ router.get("/radio", async (req, res) => {
         const finalIds =
             type === "vibe"
                 ? trackIds.slice(0, limitNum) // Already sorted by match score
-                : trackIds.sort(() => Math.random() - 0.5).slice(0, limitNum);
+                : shuffleArray(trackIds).slice(0, limitNum);
 
         if (finalIds.length === 0) {
             return res.json({ tracks: [] });
@@ -4605,7 +4307,9 @@ router.get("/radio", async (req, res) => {
             });
 
             if (orderedTracks.length > 50) {
-                logger.debug(`... and ${orderedTracks.length - 50} more tracks`);
+                logger.debug(
+                    `... and ${orderedTracks.length - 50} more tracks`
+                );
             }
 
             logger.debug("=".repeat(100) + "\n");
@@ -4652,9 +4356,7 @@ router.get("/radio", async (req, res) => {
 
         // For vibe mode, keep sorted order. For other modes, shuffle.
         const finalTracks =
-            type === "vibe"
-                ? transformedTracks
-                : transformedTracks.sort(() => Math.random() - 0.5);
+            type === "vibe" ? transformedTracks : shuffleArray(transformedTracks);
 
         // Include source features if this was a vibe request
         const response: any = { tracks: finalTracks };

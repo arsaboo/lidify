@@ -8,13 +8,49 @@ import { howlerEngine } from "@/lib/howler-engine";
 import { audioSeekEmitter } from "@/lib/audio-seek-emitter";
 import { dispatchQueryEvent } from "@/lib/query-events";
 import {
+    playbackStateMachine,
+    operationLock,
+    HeartbeatMonitor,
+} from "@/lib/audio";
+import {
     useEffect,
     useLayoutEffect,
     useRef,
     memo,
     useCallback,
-    useMemo,
 } from "react";
+
+function getNextTrackInfo(
+    queue: { id: string; filePath?: string }[],
+    currentIndex: number,
+    isShuffle: boolean,
+    shuffleIndices: number[],
+    repeatMode: "off" | "one" | "all"
+): { id: string; filePath?: string } | null {
+    if (queue.length === 0) return null;
+
+    let nextIndex: number;
+    if (isShuffle) {
+        const currentShufflePos = shuffleIndices.indexOf(currentIndex);
+        if (currentShufflePos < shuffleIndices.length - 1) {
+            nextIndex = shuffleIndices[currentShufflePos + 1];
+        } else if (repeatMode === "all") {
+            nextIndex = shuffleIndices[0];
+        } else {
+            return null;
+        }
+    } else {
+        if (currentIndex < queue.length - 1) {
+            nextIndex = currentIndex + 1;
+        } else if (repeatMode === "all") {
+            nextIndex = 0;
+        } else {
+            return null;
+        }
+    }
+
+    return queue[nextIndex] || null;
+}
 
 function podcastDebugEnabled(): boolean {
     try {
@@ -53,6 +89,9 @@ export const HowlerAudioElement = memo(function HowlerAudioElement() {
         setCurrentPodcast,
         setPlaybackType,
         queue,
+        currentIndex,
+        isShuffle,
+        shuffleIndices,
     } = useAudioState();
 
     // Playback context
@@ -98,6 +137,73 @@ export const HowlerAudioElement = memo(function HowlerAudioElement() {
     // Debounce timer for rapid podcast seeks
     const seekDebounceRef = useRef<NodeJS.Timeout | null>(null);
     const pendingSeekTimeRef = useRef<number | null>(null);
+    // Preload management
+    const preloadTimeoutRef = useRef<NodeJS.Timeout | null>(null);
+    const lastPreloadedTrackIdRef = useRef<string | null>(null);
+
+    // Heartbeat monitor for detecting stalled playback
+    const heartbeatRef = useRef<HeartbeatMonitor | null>(null);
+
+    // Initialize heartbeat monitor
+    useEffect(() => {
+        heartbeatRef.current = new HeartbeatMonitor({
+            onStall: () => {
+                // Playback stalled - time not moving but Howler says playing
+                console.warn("[HowlerAudioElement] Heartbeat detected stall");
+                playbackStateMachine.transition("BUFFERING");
+                setIsBuffering(true);
+                heartbeatRef.current?.startBufferTimeout();
+            },
+            onUnexpectedStop: () => {
+                // Howler stopped without us knowing
+                console.warn("[HowlerAudioElement] Heartbeat detected unexpected stop");
+                if (playbackStateMachine.isPlaying) {
+                    // Sync React state to actual state
+                    setIsPlaying(false);
+                    playbackStateMachine.forceTransition("READY");
+                }
+            },
+            onBufferTimeout: () => {
+                // Been buffering too long - likely connection lost
+                console.error("[HowlerAudioElement] Buffer timeout - connection may be lost");
+                playbackStateMachine.transition("ERROR", {
+                    error: "Connection lost - audio stream timed out",
+                    errorCode: 408,
+                });
+                setIsPlaying(false);
+                setIsBuffering(false);
+            },
+            onRecovery: () => {
+                // Recovered from stall
+                console.log("[HowlerAudioElement] Recovered from stall");
+                if (playbackStateMachine.isBuffering) {
+                    playbackStateMachine.transition("PLAYING");
+                    setIsBuffering(false);
+                }
+            },
+            getCurrentTime: () => howlerEngine.getCurrentTime(),
+            isActuallyPlaying: () => howlerEngine.isPlaying(),
+        });
+
+        return () => {
+            heartbeatRef.current?.destroy();
+            heartbeatRef.current = null;
+        };
+    }, [setIsBuffering, setIsPlaying]);
+
+    // Start/stop heartbeat based on playback state
+    useEffect(() => {
+        if (isPlaying && !isBuffering) {
+            heartbeatRef.current?.start();
+        } else {
+            heartbeatRef.current?.stop();
+        }
+    }, [isPlaying, isBuffering]);
+
+    // Initialize Howler engine from saved preferences on mount
+    useEffect(() => {
+        howlerEngine.initializeFromStorage();
+    }, []);
 
     // Reset duration when nothing is playing
     useEffect(() => {
@@ -112,6 +218,9 @@ export const HowlerAudioElement = memo(function HowlerAudioElement() {
             // Use setCurrentTimeFromEngine to respect seek lock
             // This prevents stale timeupdate events from overwriting optimistic seek updates
             setCurrentTimeFromEngine(data.time);
+
+            // Notify heartbeat of progress to detect stalls
+            heartbeatRef.current?.notifyProgress(data.time);
         };
 
         const handleLoad = (data: { duration: number }) => {
@@ -121,6 +230,11 @@ export const HowlerAudioElement = memo(function HowlerAudioElement() {
                 currentPodcast?.duration ||
                 0;
             setDuration(data.duration || fallbackDuration);
+
+            // Transition state machine - load complete
+            if (playbackStateMachine.getState() === "LOADING") {
+                playbackStateMachine.transition("READY");
+            }
         };
 
         const handleEnd = () => {
@@ -148,23 +262,26 @@ export const HowlerAudioElement = memo(function HowlerAudioElement() {
             }
         };
 
-        const handleError = (data: { error: any }) => {
+        const handleError = (data: { error: unknown }) => {
             console.error("[HowlerAudioElement] Playback error:", data.error);
+
+            // Transition state machine to ERROR
+            const errorMessage = data.error instanceof Error
+                ? data.error.message
+                : String(data.error);
+            playbackStateMachine.forceTransition("ERROR", { error: errorMessage });
+
             setIsPlaying(false);
+            setIsBuffering(false);
             isUserInitiatedRef.current = false;
+            heartbeatRef.current?.stop();
 
             if (playbackType === "track") {
                 if (queue.length > 1) {
-                    console.log(
-                        "[HowlerAudioElement] Track failed, trying next in queue"
-                    );
                     lastTrackIdRef.current = null;
                     isLoadingRef.current = false;
                     next();
                 } else {
-                    console.log(
-                        "[HowlerAudioElement] Track failed, no more in queue - clearing"
-                    );
                     lastTrackIdRef.current = null;
                     isLoadingRef.current = false;
                     setCurrentTrack(null);
@@ -180,6 +297,9 @@ export const HowlerAudioElement = memo(function HowlerAudioElement() {
         };
 
         const handlePlay = () => {
+            // Transition state machine to PLAYING
+            playbackStateMachine.transition("PLAYING");
+
             if (!isUserInitiatedRef.current) {
                 setIsPlaying(true);
             }
@@ -189,6 +309,11 @@ export const HowlerAudioElement = memo(function HowlerAudioElement() {
         const handlePause = () => {
             if (isLoadingRef.current) return;
             if (seekReloadInProgressRef.current) return;
+
+            // Transition state machine to READY (paused)
+            if (playbackStateMachine.isPlaying) {
+                playbackStateMachine.transition("READY");
+            }
 
             if (!isUserInitiatedRef.current) {
                 setIsPlaying(false);
@@ -250,7 +375,7 @@ export const HowlerAudioElement = memo(function HowlerAudioElement() {
                         lastPlayedAt: new Date(),
                     },
                 });
-                
+
                 dispatchQueryEvent("audiobook-progress-updated");
             } catch (err) {
                 console.error(
@@ -284,7 +409,7 @@ export const HowlerAudioElement = memo(function HowlerAudioElement() {
                     duration,
                     isFinished
                 );
-                
+
                 dispatchQueryEvent("podcast-progress-updated");
             } catch (err) {
                 console.error(
@@ -308,6 +433,8 @@ export const HowlerAudioElement = memo(function HowlerAudioElement() {
             howlerEngine.stop();
             lastTrackIdRef.current = null;
             isLoadingRef.current = false;
+            playbackStateMachine.forceTransition("IDLE");
+            heartbeatRef.current?.stop();
             return;
         }
 
@@ -333,6 +460,9 @@ export const HowlerAudioElement = memo(function HowlerAudioElement() {
         lastTrackIdRef.current = currentMediaId;
         loadIdRef.current += 1;
         const thisLoadId = loadIdRef.current;
+
+        // Transition state machine to LOADING
+        playbackStateMachine.forceTransition("LOADING");
 
         let streamUrl: string | null = null;
         let startTime = 0;
@@ -450,6 +580,59 @@ export const HowlerAudioElement = memo(function HowlerAudioElement() {
             isLoadingRef.current = false;
         }
     }, [currentTrack, currentAudiobook, currentPodcast, playbackType, setDuration]);
+
+    // Preload next track for gapless playback (music only)
+    useEffect(() => {
+        // Only preload for music tracks, not podcasts/audiobooks
+        if (playbackType !== "track" || !currentTrack || !isPlaying) {
+            return;
+        }
+
+        // Clear any pending preload timeout
+        if (preloadTimeoutRef.current) {
+            clearTimeout(preloadTimeoutRef.current);
+            preloadTimeoutRef.current = null;
+        }
+
+        const nextTrack = getNextTrackInfo(
+            queue,
+            currentIndex,
+            isShuffle,
+            shuffleIndices,
+            repeatMode
+        );
+
+        // Don't preload if no next track or already preloaded this one
+        if (!nextTrack || nextTrack.id === lastPreloadedTrackIdRef.current) {
+            return;
+        }
+
+        // Preload after 2 seconds of playback to avoid preloading during rapid skipping
+        preloadTimeoutRef.current = setTimeout(() => {
+            const streamUrl = api.getStreamUrl(nextTrack.id);
+
+            // Determine format from file path
+            let format = "mp3";
+            const filePath = nextTrack.filePath || "";
+            if (filePath) {
+                const ext = filePath.split(".").pop()?.toLowerCase();
+                if (ext === "flac") format = "flac";
+                else if (ext === "m4a" || ext === "aac") format = "mp4";
+                else if (ext === "ogg" || ext === "opus") format = "webm";
+                else if (ext === "wav") format = "wav";
+            }
+
+            howlerEngine.preload(streamUrl, format);
+            lastPreloadedTrackIdRef.current = nextTrack.id;
+        }, 2000);
+
+        return () => {
+            if (preloadTimeoutRef.current) {
+                clearTimeout(preloadTimeoutRef.current);
+                preloadTimeoutRef.current = null;
+            }
+        };
+    }, [playbackType, currentTrack, isPlaying, queue, currentIndex, isShuffle, shuffleIndices, repeatMode]);
 
     // Check podcast cache status and control canSeek
     useEffect(() => {
@@ -686,14 +869,14 @@ export const HowlerAudioElement = memo(function HowlerAudioElement() {
     useEffect(() => {
         // Store previous time to detect large skips vs fine scrubbing
         let previousTime = howlerEngine.getCurrentTime();
-        
+
         const handleSeek = async (time: number) => {
             // Increment seek operation ID to track this specific seek
             seekOperationIdRef.current += 1;
             const thisSeekId = seekOperationIdRef.current;
 
             const wasPlayingAtSeekStart = howlerEngine.isPlaying();
-            
+
             // Detect if this is a large skip (like 30s buttons) vs fine scrubbing
             const timeDelta = Math.abs(time - previousTime);
             const isLargeSkip = timeDelta >= 10; // 10+ seconds = large skip (30s, 15s buttons)
@@ -741,17 +924,17 @@ export const HowlerAudioElement = memo(function HowlerAudioElement() {
                 pendingSeekTimeRef.current = time;
 
                 const [podcastId, episodeId] = currentPodcast.id.split(":");
-                
+
                 // Execute the seek logic - immediately for large skips, debounced for fine scrubbing
                 const executeSeek = async () => {
                     const seekTime = pendingSeekTimeRef.current ?? time;
                     pendingSeekTimeRef.current = null;
-                    
+
                     // Check if this seek is still current
                     if (seekOperationIdRef.current !== thisSeekId) {
                         return;
                     }
-                    
+
                     try {
                         const status = await api.getPodcastEpisodeCacheStatus(
                             podcastId,
@@ -780,25 +963,29 @@ export const HowlerAudioElement = memo(function HowlerAudioElement() {
 
                             // Direct seek - howlerEngine now handles seek locking internally
                             howlerEngine.seek(seekTime);
-                            
+
                             // Verify seek succeeded after a short delay
                             setTimeout(() => {
                                 if (seekOperationIdRef.current !== thisSeekId) {
                                     return;
                                 }
-                                
-                                const actualPos = howlerEngine.getActualCurrentTime();
-                                const seekSucceeded = Math.abs(actualPos - seekTime) < 5; // Within 5 seconds
-                                
+
+                                const actualPos =
+                                    howlerEngine.getActualCurrentTime();
+                                const seekSucceeded =
+                                    Math.abs(actualPos - seekTime) < 5; // Within 5 seconds
+
                                 podcastDebugLog("seek: direct seek result", {
                                     seekTime,
                                     actualPos,
                                     seekSucceeded,
                                 });
-                                
+
                                 if (!seekSucceeded) {
                                     // Direct seek failed, fall back to reload pattern
-                                    podcastDebugLog("seek: direct seek failed, falling back to reload");
+                                    podcastDebugLog(
+                                        "seek: direct seek failed, falling back to reload"
+                                    );
                                     seekReloadInProgressRef.current = true;
 
                                     howlerEngine.reload();
@@ -808,7 +995,10 @@ export const HowlerAudioElement = memo(function HowlerAudioElement() {
                                         seekReloadListenerRef.current = null;
                                         seekReloadInProgressRef.current = false;
 
-                                        if (seekOperationIdRef.current !== thisSeekId) {
+                                        if (
+                                            seekOperationIdRef.current !==
+                                            thisSeekId
+                                        ) {
                                             return;
                                         }
 
@@ -824,12 +1014,15 @@ export const HowlerAudioElement = memo(function HowlerAudioElement() {
                                     howlerEngine.on("load", onLoad);
                                 } else {
                                     // Seek succeeded - resume playback if needed
-                                    if (wasPlayingAtSeekStart && !howlerEngine.isPlaying()) {
+                                    if (
+                                        wasPlayingAtSeekStart &&
+                                        !howlerEngine.isPlaying()
+                                    ) {
                                         howlerEngine.play();
                                     }
                                 }
                             }, 150);
-                            
+
                             return;
                         }
                     } catch (e) {
@@ -847,6 +1040,11 @@ export const HowlerAudioElement = memo(function HowlerAudioElement() {
                     // Not cached - try direct seek
                     howlerEngine.seek(seekTime);
 
+                    // For non-cached streams, we rely on the browser's ability to seek via Range requests.
+                    // If that fails, we shouldn't stop playback. We'll just let it try to buffer.
+                    // We only check for success to log debug info, but we won't force a pause/poll loop
+                    // which caused playback to stop completely in some cases.
+
                     seekCheckTimeoutRef.current = setTimeout(() => {
                         // Check if this seek is still current
                         if (seekOperationIdRef.current !== thisSeekId) {
@@ -854,9 +1052,13 @@ export const HowlerAudioElement = memo(function HowlerAudioElement() {
                         }
 
                         try {
-                            const actualPos = howlerEngine.getActualCurrentTime();
-                            const seekFailed = seekTime > 30 && actualPos < 30;
-                            podcastDebugLog("seek check", {
+                            const actualPos =
+                                howlerEngine.getActualCurrentTime();
+                            // Improved check: if we are more than 5 seconds away from target
+                            const seekFailed =
+                                Math.abs(actualPos - seekTime) > 5;
+
+                            podcastDebugLog("seek check (streaming)", {
                                 time: seekTime,
                                 actualPos,
                                 seekFailed,
@@ -864,32 +1066,34 @@ export const HowlerAudioElement = memo(function HowlerAudioElement() {
                                 episodeId,
                             });
 
-                            if (seekFailed) {
-                                howlerEngine.pause();
-                                setIsBuffering(true);
-                                setTargetSeekPosition(seekTime);
-                                setIsPlaying(false);
-                                startCachePolling(podcastId, episodeId, seekTime);
-                            }
+                            // If seek failed during streaming, we don't pause.
+                            // We assume the browser is buffering or the stream doesn't support seeking.
+                            // Pausing here would break playback if the seek just takes a while.
                         } catch (e) {
                             console.error(
                                 "[HowlerAudioElement] Seek check error:",
                                 e
                             );
                         }
-                    }, 1000);
+                    }, 2000);
                 };
-                
+
                 // For large skips (30s buttons), execute immediately for responsive feel
                 // For fine scrubbing (progress bar), debounce to prevent spamming
                 if (isLargeSkip) {
-                    podcastDebugLog("seek: large skip, executing immediately", { timeDelta, time });
+                    podcastDebugLog("seek: large skip, executing immediately", {
+                        timeDelta,
+                        time,
+                    });
                     executeSeek();
                 } else {
-                    podcastDebugLog("seek: fine scrub, debouncing", { timeDelta, time });
+                    podcastDebugLog("seek: fine scrub, debouncing", {
+                        timeDelta,
+                        time,
+                    });
                     seekDebounceRef.current = setTimeout(executeSeek, 150);
                 }
-                
+
                 return;
             }
 
@@ -988,6 +1192,11 @@ export const HowlerAudioElement = memo(function HowlerAudioElement() {
                 howlerEngine.off("load", cachePollingLoadListenerRef.current);
                 cachePollingLoadListenerRef.current = null;
             }
+            // Clean up preload refs
+            if (preloadTimeoutRef.current) {
+                clearTimeout(preloadTimeoutRef.current);
+            }
+            lastPreloadedTrackIdRef.current = null;
         };
     }, []);
 

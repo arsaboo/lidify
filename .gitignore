@@ -398,4 +398,20 @@ keystore.b64
 .aider*
 
 issues/
-plans/
+plans/.claudeignore
+CLAUDE.md
+.claudeignore
+CLAUDE.md
+.claudeignore
+CLAUDE.md
+
+# =============================================================================
+# Coding Partner Documentation (keep locally, don't push to GitHub)
+# =============================================================================
+README_CODING_PARTNER.md
+
+# =============================================================================
+# Development/Debug Test Files (keep locally, don't push to GitHub)
+# =============================================================================
+frontend/test-*.tsx
+frontend/features/library/components/LazyArtistCard.tsx

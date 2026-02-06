@@ -1,5 +1,11 @@
 import rateLimit from "express-rate-limit";
 
+// Trust proxy validation is disabled because this is a self-hosted app
+// running behind a reverse proxy (nginx/traefik in Docker). The app.set("trust proxy", true)
+// setting is required for proper IP detection and session cookies to work.
+// Since this is self-hosted (not a public API), IP spoofing to bypass rate limiting is not a concern.
+const trustProxyValidation = { validate: { trustProxy: false } };
+
 // General API rate limiter (5000 req/minute per IP)
 // This is for a single-user self-hosted app, so limits should be VERY high
 // Only exists to prevent infinite loops or bugs from DOS'ing the server
@@ -10,11 +16,23 @@ export const apiLimiter = rateLimit({
     standardHeaders: true, // Return rate limit info in the `RateLimit-*` headers
     legacyHeaders: false, // Disable the `X-RateLimit-*` headers
     skip: (req) => {
-        // Never rate limit streaming or status polling endpoints
-        return req.path.includes("/stream") || 
-               req.path.includes("/status") ||
-               req.path.includes("/health");
+        // Never rate limit streaming, status polling, or health endpoints
+        // Use precise path matching to prevent bypass via path manipulation
+        const path = req.path;
+        return (
+            path === "/health" ||
+            path === "/api/health" ||
+            // Track streaming: /api/library/tracks/:id/stream
+            (path.startsWith("/api/library/tracks/") && path.endsWith("/stream")) ||
+            // Podcast streaming: /api/podcasts/:podcastId/episodes/:episodeId/stream
+            (path.startsWith("/api/podcasts/") && path.endsWith("/stream")) ||
+            // Soulseek search polling: /api/soulseek/search/:searchId (no /status suffix)
+            /^\/api\/soulseek\/search\/[a-f0-9-]+$/.test(path) ||
+            // Spotify import status: /api/spotify/import/:jobId/status
+            /^\/api\/spotify\/import\/[a-zA-Z0-9_-]+\/status$/.test(path)
+        );
     },
+    ...trustProxyValidation,
 });
 
 // Auth limiter for login endpoints (20 attempts/15min per IP)
@@ -26,6 +44,7 @@ export const authLimiter = rateLimit({
     message: "Too many login attempts, please try again in 15 minutes.",
     standardHeaders: true,
     legacyHeaders: false,
+    ...trustProxyValidation,
 });
 
 // Media streaming limiter (higher limit: 200 streams/minute)
@@ -35,6 +54,7 @@ export const streamLimiter = rateLimit({
     message: "Too many streaming requests, please slow down.",
     standardHeaders: true,
     legacyHeaders: false,
+    ...trustProxyValidation,
 });
 
 // Image/Cover art limiter (very high limit: 500 req/minute)
@@ -45,6 +65,7 @@ export const imageLimiter = rateLimit({
     message: "Too many image requests, please slow down.",
     standardHeaders: true,
     legacyHeaders: false,
+    ...trustProxyValidation,
 });
 
 // Download limiter (100 req/minute)
@@ -55,4 +76,5 @@ export const downloadLimiter = rateLimit({
     message: "Too many download requests, please try again later.",
     standardHeaders: true,
     legacyHeaders: false,
+    ...trustProxyValidation,
 });
